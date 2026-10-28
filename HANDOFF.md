@@ -67,3 +67,11 @@ Do NOT use hardcoded screen coordinate ratios or brittle regex hacks. Implement 
   - https://www.instagram.com/reel/Dbd6PFPq3-c/?cplk=ZWpnMnFva29hZWxq
 - **End-Goal Full Work Automation Reference:**
   - https://www.instagram.com/reel/DexBiR-T4ZW/?obrf=NXdlMGo3Njhkc3Fq
+
+---
+## 4. v8 production build status (branch `aero-production-build`)
+- **brain.py**: model list comes from `GET /openai/v1/models`; dead models (404/403/decommissioned/429) are quarantined; native `tools` API (no JSON-in-prompt), plain-chat fallback, invalid tool args rejected.
+- **main.py**: streaming VAD (adaptive floor, 450 ms pre-roll), Whisper called with **no prompt** + `verbose_json` hallucination filter + TTS-echo filter, wake word via token match, barge-in while speaking, RegisterHotKey Alt+A/S/Q (poll fallback), port-59421 lock so `launcher_daemon.py` works, `--live` cold start.
+- **tools.py**: all Spotify/YouTube/click actions go through UIA patterns on the Brave document; tabs are verified by omnibox URL before being reused; otherwise a NEW tab is opened. Diagnostics: `python tools.py --diag spotify|youtube`.
+- **ui.html**: translucent standby pill, animated rounded-window expansion, opaque-backed frosted War Room, raw WebGL reactive avatar, 6-agent telemetry.
+- Tests: `python -m pytest tests -q` (Windows-only layers mocked). Windows smoke test still required: run `.\venv\Scripts\python.exe main.py` then `.\venv\Scripts\python.exe tools.py --diag spotify`.

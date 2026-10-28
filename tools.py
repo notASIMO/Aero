@@ -1,353 +1,686 @@
-﻿import os
+"""Aero tools: OS + browser automation driven by the live Windows UI Automation tree.
+
+Rules this module follows
+- No hardcoded screen ratios/coordinates anywhere. Elements are found by role/name in
+  the live accessibility tree of Brave (Chromium exposes the DOM through UIA) and are
+  activated with UIA patterns (Invoke / DoDefaultAction). Only if a pattern is missing do
+  we click the element's *live* UIA bounding rectangle.
+- Existing tabs are never navigated unless the tab is verified (by its real URL in the
+  omnibox) to be on the target site. Otherwise a NEW tab is opened.
+- Results are verified (page title / URL) and reported honestly.
+
+Run `python tools.py --diag spotify|youtube` on Windows to dump what the UIA layer sees.
+"""
+import os
+import re
+import sys
 import time
 import ctypes
-import urllib.parse
+import difflib
 import subprocess
-import pyperclip
-import pygetwindow as gw
+import urllib.parse
+from ctypes import wintypes
 
-try:
-    ctypes.windll.shcore.SetProcessDpiAwareness(2)
-except Exception:
+IS_WIN = sys.platform == "win32"
+CREATE_NO_WINDOW = 0x08000000
+
+if IS_WIN:
     try:
-        ctypes.windll.user32.SetProcessDPIAware()
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
-        pass
-
-import pyautogui
-pyautogui.FAILSAFE = False
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
 
 try:
     import uiautomation as auto
-    HAS_UIA = True
-except Exception:
+    HAS_UIA = IS_WIN
+except Exception:  # not installed / not Windows
+    auto = None
     HAS_UIA = False
 
-CREATE_NO_WINDOW = 0x08000000
+user32 = ctypes.windll.user32 if IS_WIN else None
 
-def get_screen_size() -> tuple[int, int]:
-    return ctypes.windll.user32.GetSystemMetrics(0), ctypes.windll.user32.GetSystemMetrics(1)
 
-def win32_click(x: int, y: int, double: bool = False):
-    ctypes.windll.user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.06)
-    ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
-    ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
-    if double:
-        time.sleep(0.07)
-        ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
-        ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
+# ----------------------------------------------------------------------------
+# Pure selection logic (unit-tested; no OS access)
+# ----------------------------------------------------------------------------
+_ORD_WORDS = {
+    "first": 0, "1st": 0, "1": 0, "one": 0, "top": 0,
+    "second": 1, "2nd": 1, "2": 1, "two": 1,
+    "third": 2, "3rd": 2, "3": 2, "three": 2,
+    "fourth": 3, "4th": 3, "4": 3, "four": 3,
+    "fifth": 4, "5th": 4, "5": 4, "five": 4,
+    "sixth": 5, "6th": 5, "6": 5, "six": 5,
+}
+_LAST_WORDS = {"last", "final", "bottom", "end"}
+
+
+def resolve_ordinal(ordinal, total: int) -> int:
+    """Map 'first'/'second'/'last'/... to a list index. Empty or unknown -> first."""
+    if total <= 0:
+        return 0
+    words = re.findall(r"[a-z0-9]+", str(ordinal or "").lower())
+    if any(w in _LAST_WORDS for w in words):
+        return total - 1
+    for w in words:
+        if w in _ORD_WORDS:
+            return min(_ORD_WORDS[w], total - 1)
+    return 0
+
+
+def _tokens(s: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", (s or "").lower())
+
+
+def title_score(query: str, name: str) -> float:
+    """0..1 similarity of a spoken title to a UI label (tolerates ASR typos)."""
+    q, n = _tokens(query), _tokens(name)
+    if not q or not n:
+        return 0.0
+    hit = 0.0
+    for qt in q:
+        if qt in n:
+            hit += 1.0
+        else:
+            best = max((difflib.SequenceMatcher(None, qt, nt).ratio() for nt in n), default=0.0)
+            hit += best if best >= (0.7 if len(qt) >= 5 else 0.85) else 0.0
+    score = hit / len(q)
+    if " ".join(q) in " ".join(n):
+        score = min(1.0, score + 0.15)
+    return score
+
+
+def pick_candidate(cands: list[dict], ordinal: str = "", title: str = ""):
+    """Choose by title if given, else by ordinal (default first). cands: [{'name':..}, ..]"""
+    if not cands:
+        return None
+    if title.strip():
+        scored = [(title_score(title, c["name"]), i) for i, c in enumerate(cands)]
+        best = max(scored, key=lambda t: (t[0], -t[1]))
+        return cands[best[1]] if best[0] >= 0.5 else None
+    return cands[resolve_ordinal(ordinal, len(cands))]
+
+
+def extract_video_id(href: str) -> str:
+    m = re.search(r"[?&]v=([A-Za-z0-9_-]{11})", href or "")
+    return m.group(1) if m else ""
+
+
+def spotify_play_label(name: str) -> str:
+    """'Play Sapphire by Ed Sheeran' -> 'Sapphire'."""
+    t = re.sub(r"^\s*play\s+", "", name or "", flags=re.I)
+    return re.split(r"\s+by\s+", t, maxsplit=1, flags=re.I)[0].strip()
+
+
+# ----------------------------------------------------------------------------
+# Win32 helpers (keys, windows, focus)
+# ----------------------------------------------------------------------------
+VK = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "tab": 0x09, "enter": 0x0D,
+      "left": 0x25, "right": 0x27, "pgup": 0x21, "pgdn": 0x22,
+      "w": 0x57, "t": 0x54, "playpause": 0xB3, "next": 0xB0, "prev": 0xB1,
+      "volup": 0xAF, "voldown": 0xAE, "mute": 0xAD}
+
+
+def press(*names: str):
+    """Press a key chord using hardware-level key events (media keys, Ctrl+W, ...)."""
+    if not IS_WIN:
+        return
+    codes = [VK[n] for n in names]
+    for c in codes:
+        user32.keybd_event(c, 0, 0, 0)
+    for c in reversed(codes):
+        user32.keybd_event(c, 0, 2, 0)
+    time.sleep(0.03)
+
+
+def list_top_windows() -> list[dict]:
+    """All visible top-level windows (any virtual desktop) in z-order."""
+    out: list[dict] = []
+    if not IS_WIN:
+        return out
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(h, _):
+        if user32.IsWindowVisible(h):
+            n = user32.GetWindowTextLengthW(h)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            user32.GetWindowTextW(h, buf, n + 1)
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(h, cls, 256)
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            out.append({"hwnd": h, "title": buf.value, "cls": cls.value, "pid": pid.value})
+        return True
+
+    user32.EnumWindows(proc(cb), 0)
+    return out
+
+
+def find_windows_by_title(keyword: str) -> list[dict]:
+    kw = keyword.lower().strip()
+    return [w for w in list_top_windows()
+            if w["title"] and kw in w["title"].lower() and "aeroos" not in w["title"].lower()]
+
+
+def focus_hwnd(hwnd: int) -> bool:
+    if not IS_WIN or not hwnd:
+        return False
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        fg = user32.GetForegroundWindow()
+        cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None)
+        user32.AttachThreadInput(cur_tid, fg_tid, True)
+        user32.keybd_event(0x12, 0, 0, 0)          # ALT tap lifts the foreground lock
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        user32.AttachThreadInput(cur_tid, fg_tid, False)
+        time.sleep(0.12)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
 
 def get_brave_path() -> str:
-    for p in (
-        r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-        r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
-        os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")
-    ):
+    for p in (r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+              r"C:\Program Files (x86)\BraveSoftware\Brave-Browser\Application\brave.exe",
+              os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe")):
         if os.path.exists(p):
             return p
     return "brave"
 
-def bring_window_to_front(win) -> bool:
+
+def launch_brave_new_tab(url: str):
+    """With Brave running this opens a NEW tab in the last active window (never reuses a tab)."""
+    subprocess.Popen([get_brave_path(), url], creationflags=CREATE_NO_WINDOW)
+
+
+def wait_for(fn, timeout: float, interval: float = 0.2):
+    end = time.time() + timeout
+    while True:
+        try:
+            v = fn()
+        except Exception:
+            v = None
+        if v:
+            return v
+        if time.time() >= end:
+            return None
+        time.sleep(interval)
+
+
+# ----------------------------------------------------------------------------
+# UIA helpers
+# ----------------------------------------------------------------------------
+def _ct(name: str):
+    return getattr(auto.ControlType, name)
+
+
+def uia_find(root, *, control_type: str = "", class_name: str = "", first: bool = False):
+    """Native UIA FindAll/FindFirst (fast). Falls back to a bounded tree walk."""
+    if not HAS_UIA or root is None:
+        return None if first else []
     try:
-        hwnd = win._hWnd
-        ctypes.windll.user32.ShowWindow(hwnd, 9 if win.isMinimized else 5)
-        ctypes.windll.user32.keybd_event(0x12, 0, 0, 0)
-        ctypes.windll.user32.SetForegroundWindow(hwnd)
-        ctypes.windll.user32.keybd_event(0x12, 0, 2, 0)
-        time.sleep(0.22)
+        iua = auto._AutomationClient.instance().IUIAutomation
+        conds = []
+        if control_type:
+            conds.append(iua.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, _ct(control_type)))
+        if class_name:
+            conds.append(iua.CreatePropertyCondition(auto.PropertyId.ClassNameProperty, class_name))
+        cond = conds[0] if len(conds) == 1 else iua.CreateAndConditionFromArray(conds)
+        mk = getattr(auto, "CreateControlFromElement", None) or auto.Control.CreateControlFromElement
+        if first:
+            el = root.Element.FindFirst(auto.TreeScope.Descendants, cond)
+            return mk(el) if el else None
+        arr = root.Element.FindAll(auto.TreeScope.Descendants, cond)
+        return [mk(arr.GetElement(i)) for i in range(arr.Length)]
+    except Exception:
+        pass
+    # Fallback: bounded walk
+    found = []
+    try:
+        for ctrl, _ in auto.WalkControl(root, includeTop=False, maxDepth=30):
+            if control_type and ctrl.ControlTypeName != control_type:
+                continue
+            if class_name and ctrl.ClassName != class_name:
+                continue
+            if first:
+                return ctrl
+            found.append(ctrl)
+            if len(found) > 800:
+                break
+    except Exception:
+        pass
+    return None if first else found
+
+
+def uia_activate(ctrl) -> str:
+    """Activate an element via UIA patterns; click its live rectangle only as a last resort."""
+    for getter, call in (("GetInvokePattern", "Invoke"),
+                         ("GetLegacyIAccessiblePattern", "DoDefaultAction")):
+        try:
+            pat = getattr(ctrl, getter)()
+            if pat:
+                getattr(pat, call)()
+                return call
+        except Exception:
+            continue
+    try:
+        sp = ctrl.GetScrollItemPattern()
+        if sp:
+            sp.ScrollIntoView()
+    except Exception:
+        pass
+    try:
+        ctrl.Click(simulateMove=False)  # live UIA rect of this element, not a screen ratio
+        return "Click"
+    except Exception:
+        return ""
+
+
+def ctrl_name(c) -> str:
+    try:
+        return (c.Name or "").strip()
+    except Exception:
+        return ""
+
+
+def ctrl_offscreen(c) -> bool:
+    try:
+        return bool(c.IsOffscreen)
+    except Exception:
+        return False
+
+
+def ctrl_href(c) -> str:
+    try:
+        return (c.GetLegacyIAccessiblePattern().Value or "")
+    except Exception:
+        return ""
+
+
+def prefer_visible(items: list[dict]) -> list[dict]:
+    vis = [i for i in items if not i.get("offscreen")]
+    return vis or items
+
+
+# ----------------------------------------------------------------------------
+# Brave: windows, tabs, URLs
+# ----------------------------------------------------------------------------
+def brave_windows() -> list:
+    """UIA controls for real Brave browser windows (they contain a Chromium omnibox)."""
+    wins = []
+    if not HAS_UIA:
+        return wins
+    for w in list_top_windows():
+        if w["cls"] != "Chrome_WidgetWin_1" or "brave" not in w["title"].lower():
+            continue
+        try:
+            c = auto.ControlFromHandle(w["hwnd"])
+            if c and omnibox(c) is not None:
+                wins.append(c)
+        except Exception:
+            continue
+    return wins
+
+
+def omnibox(win):
+    return uia_find(win, control_type="EditControl", class_name="OmniboxViewViews", first=True)
+
+
+def omnibox_url(win) -> str:
+    ob = omnibox(win)
+    if ob is None:
+        return ""
+    try:
+        return (ob.GetValuePattern().Value or "").strip()
+    except Exception:
+        return ""
+
+
+def page_document(win):
+    return uia_find(win, control_type="DocumentControl", first=True)
+
+
+def tab_items(win) -> list:
+    return uia_find(win, control_type="TabItemControl")
+
+
+def tab_selected(tab) -> bool:
+    try:
+        return bool(tab.GetSelectionItemPattern().IsSelected)
+    except Exception:
+        return False
+
+
+def select_tab(tab) -> bool:
+    try:
+        tab.GetSelectionItemPattern().Select()
+        return True
+    except Exception:
+        return uia_activate(tab) != ""
+
+
+SITES = {
+    "spotify": {"host": "open.spotify.com", "hints": ("spotify", "\u2022", "audio playing"),
+                "home": "https://open.spotify.com"},
+    "youtube": {"host": "youtube.com", "hints": ("youtube", "audio playing"),
+                "home": "https://www.youtube.com"},
+}
+
+
+def locate_site_window(site: str):
+    """Find a Brave window whose ACTIVE tab is on the site, or select a verified site tab.
+
+    A tab is only ever treated as the site's tab after its omnibox URL confirms it, so a
+    work tab titled e.g. 'Spotify API docs' is never hijacked. Tabs we select while
+    probing are restored if they turn out not to match.
+    """
+    cfg = SITES[site]
+    host = cfg["host"]
+    wins = brave_windows()
+    for w in wins:
+        if host in omnibox_url(w).lower():
+            return w
+    for w in wins:
+        tabs = tab_items(w)
+        original = next((t for t in tabs if tab_selected(t)), None)
+        for t in tabs:
+            nm = ctrl_name(t).lower()
+            if not any(h in nm for h in cfg["hints"]) or tab_selected(t):
+                continue
+            if select_tab(t) and wait_for(lambda: host in omnibox_url(w).lower(), 1.2, 0.1):
+                return w
+        if original is not None:
+            select_tab(original)  # probing found nothing here: put the user's tab back
+    return None
+
+
+def navigate_verified_tab(win, url: str) -> bool:
+    ob = omnibox(win)
+    if ob is None:
+        return False
+    try:
+        ob.GetValuePattern().SetValue(url)
+        ob.SendKeys("{Enter}", waitTime=0.05)
         return True
     except Exception:
         return False
 
-def find_windows_by_title(keyword: str):
-    kw = keyword.lower().strip()
-    return [w for w in gw.getAllWindows() if w.title and kw in w.title.lower() and "aeroos" not in w.title.lower()]
 
-def focus_or_open_browser_tab(tab_keyword: str, target_url: str, navigate_existing_tab: bool = False) -> str:
-    """
-    SAFE TAB MANAGEMENT:
-    1. Scans all open windows and Brave TabItemControls via Windows UIAutomation.
-    2. If a tab matching `tab_keyword` (e.g. 'Spotify' or 'YouTube') is already open, clicks that exact tab!
-    3. If `navigate_existing_tab` is True AND we are confirmed inside that matching tab, updates its URL or search box.
-    4. Otherwise opens a NEW tab in Brave (`brave.exe <url>`) so it NEVER overwrites Devang's current work tab!
-    """
-    # 1. Check if a window already has tab_keyword as its active title
-    matching_wins = find_windows_by_title(tab_keyword)
-    if matching_wins:
-        bring_window_to_front(matching_wins[0])
-        if navigate_existing_tab and target_url:
-            pyautogui.hotkey("ctrl", "l")
-            time.sleep(0.12)
-            pyperclip.copy(target_url)
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.08)
-            pyautogui.press("enter")
-        return f"Focused existing {tab_keyword} window."
-
-    # 2. Check inside Brave's tab strip using UIAutomation for a background tab matching tab_keyword
-    brave_wins = find_windows_by_title("brave")
-    if brave_wins and HAS_UIA:
-        bring_window_to_front(brave_wins[0])
+def prepare_site(site: str, url: str, navigate: bool):
+    """Return (brave_win_control, how) with the site's tab active. Never touches work tabs."""
+    cfg = SITES[site]
+    win = locate_site_window(site)
+    if win is not None:
         try:
-            root = auto.GetForegroundControl()
-            if root:
-                for ctrl, _ in auto.WalkControl(root, maxDepth=7):
-                    if ctrl.ControlTypeName == "TabItemControl" and tab_keyword.lower() in (ctrl.Name or "").lower():
-                        rect = ctrl.BoundingRectangle
-                        if rect:
-                            win32_click((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-                            time.sleep(0.25)
-                            if navigate_existing_tab and target_url:
-                                pyautogui.hotkey("ctrl", "l")
-                                time.sleep(0.12)
-                                pyperclip.copy(target_url)
-                                pyautogui.hotkey("ctrl", "v")
-                                time.sleep(0.08)
-                                pyautogui.press("enter")
-                            return f"Switched to existing {tab_keyword} tab."
+            focus_hwnd(win.NativeWindowHandle)
         except Exception:
             pass
+        if navigate and url:
+            navigate_verified_tab(win, url)
+        return win, "existing"
+    launch_brave_new_tab(url or cfg["home"])
+    win = wait_for(lambda: next((w for w in brave_windows() if cfg["host"] in omnibox_url(w).lower()), None),
+                   14, 0.3)
+    return win, "new"
 
-    # 3. Open in a brand-new tab via Brave CLI (never overwrites active tab!)
-    if target_url:
-        subprocess.Popen([get_brave_path(), "--force-renderer-accessibility", target_url], creationflags=CREATE_NO_WINDOW)
-        return f"Opened {tab_keyword} in a new Brave tab."
-    return f"Could not find {tab_keyword}."
 
-def scan_live_dom_elements(role_filter: str = "any", text_query: str = "", main_viewport_only: bool = True) -> list[dict]:
-    """
-    Walks the live Windows Accessibility / Browser DOM tree of the foreground window
-    and returns real interactive UI elements with their exact screen coordinates.
-    """
-    if not HAS_UIA:
-        return []
-    sw, sh = get_screen_size()
-    elements = []
-    try:
-        root = auto.GetForegroundControl()
-        if not root:
-            return []
-        allowed_types = {
-            "button": ("ButtonControl",),
-            "link": ("HyperlinkControl", "ListItemControl"),
-            "input": ("EditControl", "ComboBoxControl"),
-            "any": ("ButtonControl", "HyperlinkControl", "ListItemControl", "EditControl", "TabItemControl")
-        }.get(role_filter.lower(), ("ButtonControl", "HyperlinkControl", "ListItemControl", "EditControl"))
+# ----------------------------------------------------------------------------
+# Spotify
+# ----------------------------------------------------------------------------
+def spotify_candidates(win) -> list[dict]:
+    doc = page_document(win) or win
+    out = []
+    for b in uia_find(doc, control_type="ButtonControl"):
+        nm = ctrl_name(b)
+        low = nm.lower()
+        if not low.startswith("play ") or len(nm) < 7:
+            continue          # the player-bar button is named exactly "Play"/"Pause"
+        out.append({"name": nm, "ctrl": b, "offscreen": ctrl_offscreen(b)})
+    return prefer_visible(out)
 
-        for ctrl, _ in auto.WalkControl(root, maxDepth=14):
-            if ctrl.ControlTypeName not in allowed_types:
-                continue
-            name = (ctrl.Name or "").strip()
-            if not name:
-                continue
-            rect = ctrl.BoundingRectangle
-            if not rect:
-                continue
-            w = rect.right - rect.left
-            h = rect.bottom - rect.top
-            cx = (rect.left + rect.right) // 2
-            cy = (rect.top + rect.bottom) // 2
-            if w < 14 or h < 14:
-                continue
-            if main_viewport_only:
-                # Exclude top browser chrome & left sidebars when looking for main content items
-                if cy < int(sh * 0.17) or cy > int(sh * 0.90) or cx < int(sw * 0.18):
-                    continue
-            if text_query and text_query.lower() not in name.lower():
-                continue
-            elements.append({
-                "type": ctrl.ControlTypeName,
-                "name": name[:80],
-                "x": cx,
-                "y": cy,
-                "w": w,
-                "h": h
-            })
-    except Exception:
-        pass
 
-    # Sort top-to-bottom, left-to-right, and deduplicate overlapping nodes
-    elements.sort(key=lambda e: (e["y"] // 28, e["x"]))
-    deduped = []
-    for el in elements:
-        if not deduped or abs(el["y"] - deduped[-1]["y"]) > 24 or abs(el["x"] - deduped[-1]["x"]) > 45:
-            deduped.append(el)
-    return deduped
+def _page_title(win) -> str:
+    d = page_document(win)
+    return ctrl_name(d) if d is not None else ""
 
-def resolve_ordinal(ordinal_str: str, total: int) -> int:
-    if total <= 0:
-        return 0
-    s = str(ordinal_str).lower().strip()
-    if "last" in s or "bottom" in s:
-        return total - 1
-    if any(k in s for k in ("second", "2nd", "two", "2")):
-        return min(1, total - 1)
-    if any(k in s for k in ("third", "3rd", "three", "3")):
-        return min(2, total - 1)
-    if any(k in s for k in ("fourth", "4th", "four", "4")):
-        return min(3, total - 1)
-    return 0
 
-def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "first") -> str:
-    act = action.lower().strip()
+def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "", title: str = "") -> str:
+    act = (action or "").lower().strip()
     if act in ("pause", "resume", "toggle"):
-        pyautogui.press("playpause")
-        return "Toggled media playback, sir."
+        press("playpause")
+        return "Toggled playback, sir."
     if act == "next":
-        pyautogui.press("nexttrack")
-        return "Skipped to next track, sir."
+        press("next")
+        return "Next track, sir."
     if act == "previous":
-        pyautogui.press("prevtrack")
+        press("prev")
         return "Previous track, sir."
+    if not HAS_UIA:
+        return "Windows UI Automation isn't available, sir."
 
     if act == "open" and not song_query:
-        return focus_or_open_browser_tab("spotify", "https://open.spotify.com", navigate_existing_tab=False)
+        win, _ = prepare_site("spotify", SITES["spotify"]["home"], navigate=False)
+        return "Spotify is open, sir." if win else "I couldn't open Spotify in Brave, sir."
 
-    if song_query:
-        enc = urllib.parse.quote(song_query.strip())
-        url = f"https://open.spotify.com/search/{enc}/tracks"
-        focus_or_open_browser_tab("spotify", url, navigate_existing_tab=True)
-        # Poll DOM up to 4.5s until Spotify renders the track list
-        for _ in range(9):
-            time.sleep(0.5)
-            play_btns = scan_live_dom_elements(role_filter="button", text_query="Play", main_viewport_only=True)
-            if play_btns:
-                idx = resolve_ordinal(ordinal, len(play_btns))
-                target = play_btns[idx]
-                win32_click(target["x"], target["y"])
-                return f"Playing '{target['name'].replace('Play ', '')}' on Spotify, sir."
+    searching = bool(song_query) and act != "play_visible_option"
+    url = f"https://open.spotify.com/search/{urllib.parse.quote(song_query.strip())}/tracks" if searching else ""
+    win, how = prepare_site("spotify", url or SITES["spotify"]["home"], navigate=searching)
+    if win is None:
+        return "I couldn't reach Spotify in Brave, sir."
 
-    # If user asked to play the 1st / 2nd / last visible option on an already-open Spotify screen
-    sp_wins = find_windows_by_title("spotify")
-    if sp_wins:
-        bring_window_to_front(sp_wins[0])
-    play_btns = scan_live_dom_elements(role_filter="button", text_query="Play", main_viewport_only=True)
-    if play_btns:
-        idx = resolve_ordinal(ordinal, len(play_btns))
-        target = play_btns[idx]
-        win32_click(target["x"], target["y"])
-        return f"Clicked {target['name']} on Spotify, sir."
+    if searching:
+        wait_for(lambda: "/search/" in omnibox_url(win).lower(), 6, 0.2)
+    cands = wait_for(lambda: spotify_candidates(win), 10, 0.4)
+    if not cands:
+        return "Spotify didn't show any playable tracks. You may need to log in, sir."
 
-    # Also check link/list items if Spotify rendered track titles as links before hover
-    links = scan_live_dom_elements(role_filter="link", text_query=song_query, main_viewport_only=True)
-    if links:
-        idx = resolve_ordinal(ordinal, len(links))
-        target = links[idx]
-        # Hover over track title to reveal Spotify's Play button, then click the Play button
-        ctypes.windll.user32.SetCursorPos(int(target["x"]), int(target["y"]))
-        time.sleep(0.35)
-        hover_play = scan_live_dom_elements(role_filter="button", text_query="Play", main_viewport_only=True)
-        if hover_play:
-            win32_click(hover_play[0]["x"], hover_play[0]["y"])
-            return f"Playing {target['name']} on Spotify, sir."
-        win32_click(target["x"], target["y"], double=True)
-        return f"Selected {target['name']} on Spotify, sir."
+    target = pick_candidate(cands, ordinal, title)
+    if target is None:
+        return f"I couldn't find '{title}' among the visible Spotify results, sir."
 
-    return f"Opened Spotify search for {song_query or ordinal}, sir."
+    before = _page_title(win)
+    how_click = uia_activate(target["ctrl"])
+    expected = spotify_play_label(target["name"])
+    ok = wait_for(lambda: (lambda t: t != before and (expected.lower() in t.lower() or "\u2022" in t))(_page_title(win)),
+                  4.5, 0.25)
+    if ok:
+        return f"Playing {expected} on Spotify, sir."
+    return (f"I pressed play on {expected}, but Spotify didn't confirm playback, sir."
+            if how_click else f"I couldn't activate {expected} on Spotify, sir.")
 
-def execute_youtube_tool(action: str, search_query: str = "", ordinal: str = "first") -> str:
-    act = action.lower().strip()
+
+# ----------------------------------------------------------------------------
+# YouTube
+# ----------------------------------------------------------------------------
+def youtube_candidates(win) -> list[dict]:
+    doc = page_document(win) or win
+    out, seen, any_href = [], set(), False
+    for l in uia_find(doc, control_type="HyperlinkControl"):
+        nm = ctrl_name(l)
+        href = ctrl_href(l)
+        if href:
+            any_href = True
+        vid = extract_video_id(href)
+        if not vid or not nm or vid in seen:
+            continue
+        seen.add(vid)
+        out.append({"name": nm, "ctrl": l, "vid": vid, "offscreen": ctrl_offscreen(l)})
+    if not out and not any_href:
+        # Legacy href unavailable: fall back to long link names (video titles) in DOM order
+        for l in uia_find(doc, control_type="HyperlinkControl"):
+            nm = ctrl_name(l)
+            if len(nm) > 14 and nm.lower() not in {o["name"].lower() for o in out}:
+                out.append({"name": nm, "ctrl": l, "vid": "", "offscreen": ctrl_offscreen(l)})
+    return prefer_visible(out)
+
+
+def execute_youtube_tool(action: str, search_query: str = "", ordinal: str = "", title: str = "") -> str:
+    act = (action or "").lower().strip()
+    if not HAS_UIA:
+        return "Windows UI Automation isn't available, sir."
+    home = SITES["youtube"]["home"]
+
     if act == "open" and not search_query:
-        return focus_or_open_browser_tab("youtube", "https://www.youtube.com", navigate_existing_tab=False)
+        win, _ = prepare_site("youtube", home, navigate=False)
+        return "YouTube is open, sir." if win else "I couldn't open YouTube in Brave, sir."
 
-    if act == "search" or (search_query and act != "play_video"):
-        enc = urllib.parse.quote(search_query.strip())
-        url = f"https://www.youtube.com/results?search_query={enc}"
-        focus_or_open_browser_tab("youtube", url, navigate_existing_tab=True)
+    searching = bool(search_query)
+    url = f"{home}/results?search_query={urllib.parse.quote(search_query.strip())}" if searching else ""
+    win, how = prepare_site("youtube", url or home, navigate=searching)
+    if win is None:
+        return "I couldn't reach YouTube in Brave, sir."
+
+    if searching:
+        wait_for(lambda: "search_query=" in omnibox_url(win).lower(), 8, 0.2)
         if act == "search":
-            return f"Searched YouTube for '{search_query}', sir."
-        time.sleep(2.8)
+            return f"Searched YouTube for {search_query}, sir."
 
-    # Play video by live DOM inspection (first, second, third, last, or matching title)
-    yt_wins = find_windows_by_title("youtube")
-    if yt_wins:
-        bring_window_to_front(yt_wins[0])
-        time.sleep(0.2)
+    cands = wait_for(lambda: youtube_candidates(win), 10, 0.4)
+    if not cands:
+        return "I couldn't find any videos on the YouTube page, sir."
+    target = pick_candidate(cands, ordinal, title)
+    if target is None:
+        return f"I couldn't find a video matching '{title}', sir."
 
-    links = scan_live_dom_elements(role_filter="link", text_query="", main_viewport_only=True)
-    # Filter to real video title links (length > 10 chars, not 'Home'/'Shorts')
-    video_links = [el for el in links if len(el["name"]) > 10 and not el["name"].lower().startswith(("home", "shorts", "subscriptions", "filters"))]
-    if video_links:
-        idx = resolve_ordinal(ordinal, len(video_links))
-        target = video_links[idx]
-        win32_click(target["x"], target["y"])
-        return f"Playing '{target['name'][:45]}' on YouTube, sir."
+    uia_activate(target["ctrl"])
+    vid = target.get("vid", "")
+    ok = wait_for(lambda: "/watch" in omnibox_url(win).lower() and (not vid or vid in omnibox_url(win)), 6, 0.25)
+    short = re.sub(r"\s+\d[\d.,]*\s*(K|M|B)?\s*views.*$", "", target["name"])[:60]
+    return f"Playing {short} on YouTube, sir." if ok else f"I clicked {short}, but YouTube didn't open it, sir."
 
-    return "Could not find a clickable video on the current YouTube screen, sir."
 
-def execute_ui_click_tool(target_text: str = "", ordinal: str = "first", action: str = "click") -> str:
-    if action == "scroll_down":
-        pyautogui.scroll(-650)
-        return "Scrolled down, sir."
-    if action == "scroll_up":
-        pyautogui.scroll(650)
-        return "Scrolled up, sir."
+# ----------------------------------------------------------------------------
+# Generic click / scroll on the active window
+# ----------------------------------------------------------------------------
+def get_target_window():
+    """Topmost visible window that is not Aero itself."""
+    for w in list_top_windows():
+        if not w["title"] or "aeroos" in w["title"].lower():
+            continue
+        if w["cls"] in ("Shell_TrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"):
+            continue
+        return w
+    return None
 
-    matches = scan_live_dom_elements(role_filter="any", text_query=target_text, main_viewport_only=False)
-    if matches:
-        idx = resolve_ordinal(ordinal, len(matches))
-        chosen = matches[idx]
-        win32_click(chosen["x"], chosen["y"])
-        return f"Clicked '{chosen['name'][:40]}', sir."
-    return f"Could not find an element matching '{target_text}' in the active window's accessibility tree, sir."
 
+_CLICKABLE = ("ButtonControl", "HyperlinkControl", "ListItemControl", "MenuItemControl",
+              "TabItemControl", "CheckBoxControl", "RadioButtonControl", "TreeItemControl", "DataItemControl")
+
+
+def execute_ui_click_tool(target_text: str = "", ordinal: str = "", action: str = "click") -> str:
+    tw = get_target_window()
+    if tw is None or not HAS_UIA:
+        return "I couldn't find a window to act on, sir."
+    if action in ("scroll_down", "scroll_up"):
+        focus_hwnd(tw["hwnd"])
+        press("pgdn" if action == "scroll_down" else "pgup")
+        return "Scrolled down, sir." if action == "scroll_down" else "Scrolled up, sir."
+
+    root = auto.ControlFromHandle(tw["hwnd"])
+    scope = (page_document(root) if tw["cls"] == "Chrome_WidgetWin_1" else None) or root
+    cands = []
+    for ct in _CLICKABLE:
+        for c in uia_find(scope, control_type=ct):
+            nm = ctrl_name(c)
+            if nm and (title_score(target_text, nm) >= 0.6 or target_text.lower() in nm.lower()):
+                cands.append({"name": nm, "ctrl": c, "offscreen": ctrl_offscreen(c)})
+    if not cands:
+        return f"I couldn't find '{target_text}' in the active window, sir."
+    chosen = pick_candidate(prefer_visible(cands), ordinal)
+    focus_hwnd(tw["hwnd"])
+    uia_activate(chosen["ctrl"])
+    return f"Clicked {chosen['name'][:40]}, sir."
+
+
+# ----------------------------------------------------------------------------
+# OS control
+# ----------------------------------------------------------------------------
 def execute_os_tool(action: str, target: str = "") -> str:
-    act = action.lower().strip()
+    act = (action or "").lower().strip()
     if act == "new_tab":
-        url = target if target.startswith("http") else "https://www.google.com"
-        subprocess.Popen([get_brave_path(), url], creationflags=CREATE_NO_WINDOW)
-        return "Opened a new tab in Brave, sir."
-    if act == "close_tab":
-        pyautogui.hotkey("ctrl", "w")
-        return "Closed the active tab, sir."
-    if act == "next_tab":
-        pyautogui.hotkey("ctrl", "tab")
-        return "Switched to the next tab, sir."
-    if act == "prev_tab":
-        pyautogui.hotkey("ctrl", "shift", "tab")
-        return "Switched to the previous tab, sir."
-    if act == "next_desktop":
-        pyautogui.hotkey("win", "ctrl", "right")
-        return "Switched to the next virtual desktop, sir."
-    if act == "prev_desktop":
-        pyautogui.hotkey("win", "ctrl", "left")
-        return "Switched to the previous virtual desktop, sir."
+        launch_brave_new_tab(target if target.startswith("http") else "https://www.google.com")
+        return "Opened a new tab, sir."
+    chords = {
+        "close_tab": (("ctrl", "w"), "Closed the active tab, sir."),
+        "next_tab": (("ctrl", "tab"), "Next tab, sir."),
+        "prev_tab": (("ctrl", "shift", "tab"), "Previous tab, sir."),
+        "next_desktop": (("win", "ctrl", "right"), "Next desktop, sir."),
+        "prev_desktop": (("win", "ctrl", "left"), "Previous desktop, sir."),
+    }
+    if act in chords:
+        press(*chords[act][0])
+        return chords[act][1]
     if act == "switch_window":
         if target:
             wins = find_windows_by_title(target)
-            if wins:
-                bring_window_to_front(wins[0])
+            if wins and focus_hwnd(wins[0]["hwnd"]):
                 return f"Focused {target}, sir."
-        pyautogui.hotkey("alt", "tab")
-        return "Switched active window, sir."
-    if act == "volume_up":
-        for _ in range(6): pyautogui.press("volumeup")
-        return "Increased volume, sir."
-    if act == "volume_down":
-        for _ in range(6): pyautogui.press("volumedown")
-        return "Decreased volume, sir."
+            return f"I couldn't find a window named {target}, sir."
+        press("alt", "tab")
+        return "Switched window, sir."
+    if act in ("volume_up", "volume_down"):
+        for _ in range(5):
+            press("volup" if act == "volume_up" else "voldown")
+        return "Volume up, sir." if act == "volume_up" else "Volume down, sir."
     if act == "volume_mute":
-        pyautogui.press("volumemute")
-        return "Toggled audio mute, sir."
+        press("mute")
+        return "Toggled mute, sir."
     if "brightness" in act:
-        import re
         m = re.search(r"(\d+)", str(target))
-        val = int(m.group(1)) if m else (80 if "up" in act else 30)
-        subprocess.run(["powershell", "-NoProfile", "-Command", f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1, {val})"], capture_output=True, creationflags=CREATE_NO_WINDOW)
+        val = max(0, min(100, int(m.group(1)))) if m else (80 if "up" in act else 30)
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{val})"],
+                       capture_output=True, creationflags=CREATE_NO_WINDOW)
         return f"Brightness set to {val} percent, sir."
-    return f"Executed OS command {act}, sir."
+    return f"I don't know the OS action {act}, sir."
+
+
+_DANGEROUS = re.compile(r"\b(remove-item|rm|rmdir|del|erase|format|diskpart|stop-computer|restart-computer|"
+                        r"shutdown|reg\s+delete|remove-itemproperty|clear-disk|set-executionpolicy)\b", re.I)
+
 
 def execute_subagent_tool(department: str, command: str) -> str:
     dept = department.upper()
     if dept == "SENTINEL":
+        if _DANGEROUS.search(command):
+            return "Sentinel refused: that command looks destructive. Run it yourself if you mean it, sir."
         try:
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
-            out = (res.stdout + "\n" + res.stderr).strip()[:350]
-            return f"Sentinel completed execution: {out if out else 'Success.'}"
+            res = subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True,
+                                 text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
+            out = (res.stdout + "\n" + res.stderr).strip()[:300]
+            return f"Sentinel finished: {out or 'success'}."
         except Exception as e:
             return f"Sentinel error: {e}"
     if dept == "NOVA":
         subprocess.Popen("code .", shell=True, creationflags=CREATE_NO_WINDOW)
-        return f"Nova launched VS Code for: {command[:40]}"
-    return f"{dept} finished task."
+        return "Nova opened VS Code, sir."
+    return f"{dept} finished the task, sir."
+
+
+# ----------------------------------------------------------------------------
+# Diagnostics: python tools.py --diag spotify|youtube
+# ----------------------------------------------------------------------------
+def _diag(site: str):
+    print(f"UIA available: {HAS_UIA}")
+    for i, w in enumerate(brave_windows()):
+        print(f"[window {i}] active url: {omnibox_url(w)!r}")
+        print(f"   tabs: {[ctrl_name(t)[:40] for t in tab_items(w)][:15]}")
+    w = locate_site_window(site)
+    print(f"{site} window found: {w is not None}")
+    if w is not None:
+        cands = spotify_candidates(w) if site == "spotify" else youtube_candidates(w)
+        for i, c in enumerate(cands[:12]):
+            print(f"  {i + 1}. {c['name'][:80]}  offscreen={c['offscreen']}")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--diag":
+        _diag(sys.argv[2])
+    else:
+        print(__doc__)

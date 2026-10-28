@@ -2,344 +2,325 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<title>AeroOS_v7_GlassDeck</title>
+<title>AeroOS_v8_GlassDeck</title>
 <style>
-    :root {
-        --bg-deep: #060911;
-        --glass-panel: linear-gradient(145deg, rgba(22, 32, 58, 0.88) 0%, rgba(10, 15, 28, 0.94) 100%);
-        --glass-card: linear-gradient(155deg, rgba(30, 41, 70, 0.65) 0%, rgba(12, 18, 34, 0.85) 100%);
-        --border-top: rgba(255, 255, 255, 0.22);
-        --border-subtle: rgba(255, 255, 255, 0.10);
-        --cyan: #38bdf8;
-        --emerald: #34d399;
-        --violet: #c084fc;
-        --amber: #fbbf24;
-        --danger: #fb7185;
-    }
-    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
-    html, body {
-        width: 100%; height: 100%; overflow: hidden;
-        background: var(--bg-deep); color: #f8fafc;
-    }
+:root{
+  --base:#05080f; --ink:#f4f7fb; --ink2:#c3cde0; --ink3:#8b98b2;
+  --cyan:#38bdf8; --emerald:#34d399; --violet:#c084fc; --amber:#fbbf24; --rose:#fb7185;
+  --accent:var(--cyan);
+  --glass:rgba(13,19,36,.66); --glass-hi:rgba(24,34,62,.72);
+  --edge:rgba(255,255,255,.14); --edge-top:rgba(255,255,255,.34);
+}
+*{box-sizing:border-box;margin:0;padding:0;user-select:none;font-family:'Segoe UI Variable','Segoe UI',system-ui,sans-serif}
+html,body{width:100%;height:100%;overflow:hidden;background:var(--base);color:var(--ink)}
+button{font-family:'Cascadia Mono','Consolas',monospace}
 
-    /* ================= STAGE 1: DYNAMIC ISLAND PILL ================= */
-    #island-view {
-        display: flex; align-items: center; justify-content: space-between;
-        width: 100%; height: 100%; padding: 0 14px;
-        background: linear-gradient(180deg, #0f172a 0%, #070b14 100%);
-        border: 1px solid var(--border-top);
-        border-radius: 24px;
-        box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.25), 0 4px 20px rgba(0, 0, 0, 0.8);
-        cursor: pointer;
-    }
-    .island-left { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
-    .orb-dot {
-        width: 10px; height: 10px; border-radius: 50%;
-        background: var(--cyan); box-shadow: 0 0 12px var(--cyan);
-        flex-shrink: 0; transition: all 0.2s ease;
-    }
-    .island-text {
-        font-family: 'Consolas', monospace; font-size: 11px; font-weight: 700;
-        color: #f8fafc; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .wave-bars { display: flex; align-items: center; gap: 3px; height: 16px; margin: 0 10px; flex-shrink: 0; }
-    .bar { width: 2.5px; height: 4px; border-radius: 2px; background: var(--cyan); transition: height 0.08s ease; }
-    .island-btns { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
-    .g-btn {
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid rgba(255, 255, 255, 0.18);
-        color: #e2e8f0; border-radius: 9px; padding: 4px 9px;
-        font-size: 9.5px; font-family: 'Consolas', monospace; font-weight: 700;
-        white-space: nowrap; cursor: pointer; transition: all 0.15s ease;
-    }
-    .g-btn:hover { background: rgba(56, 189, 248, 0.25); border-color: var(--cyan); color: #fff; }
-    .g-btn.warn:hover { background: rgba(251, 191, 36, 0.25); border-color: var(--amber); color: var(--amber); }
-    .g-btn.kill:hover { background: rgba(251, 113, 133, 0.28); border-color: var(--danger); color: var(--danger); }
+/* ============ STAGE 1 - DYNAMIC ISLAND ============ */
+#island{
+  display:flex;align-items:center;gap:10px;width:100%;height:100%;padding:0 12px 0 16px;cursor:pointer;
+  background:linear-gradient(180deg,rgba(18,26,46,.96),rgba(7,11,20,.98));
+  border:1px solid var(--edge-top);border-radius:999px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 -8px 18px rgba(56,189,248,.05);
+  transition:background .5s ease,border-color .5s ease,filter .5s ease;
+}
+#island.standby{background:linear-gradient(180deg,rgba(18,26,46,.55),rgba(7,11,20,.62));border-color:rgba(255,255,255,.16);filter:saturate(.8)}
+#island.standby .orb{animation:breathe 3.2s ease-in-out infinite}
+.orb{width:10px;height:10px;border-radius:50%;flex:none;background:var(--accent);box-shadow:0 0 12px var(--accent);transition:background .3s,box-shadow .3s}
+@keyframes breathe{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
+#pill-text{flex:1;min-width:0;font:700 11px 'Cascadia Mono','Consolas',monospace;letter-spacing:.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+#island.standby #pill-text{color:var(--ink2);font-weight:600}
+.bars{display:flex;align-items:center;gap:3px;height:18px;flex:none}
+.bars i{display:block;width:2.5px;height:4px;border-radius:2px;background:var(--accent);transition:height .07s linear,background .3s}
+.ibtns{display:flex;gap:5px;flex:none}
+.gb{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);color:var(--ink);border-radius:999px;padding:4px 10px;font-size:10px;font-weight:700;cursor:pointer;transition:all .15s;white-space:nowrap}
+.gb:hover{background:rgba(56,189,248,.26);border-color:var(--cyan)}
+.gb.warn:hover{background:rgba(251,191,36,.25);border-color:var(--amber);color:var(--amber)}
+.gb.kill:hover{background:rgba(251,113,133,.28);border-color:var(--rose);color:var(--rose)}
 
-    /* ================= STAGE 2: DARK OBSIDIAN GLASS COMMAND DECK ================= */
-    #warroom-view {
-        display: none; flex-direction: column; justify-content: space-between;
-        width: 100%; height: 100%; padding: 14px;
-        background:
-            radial-gradient(circle at 50% 35%, rgba(56, 189, 248, 0.15) 0%, transparent 55%),
-            radial-gradient(circle at 15% 15%, rgba(192, 132, 252, 0.12) 0%, transparent 40%),
-            linear-gradient(180deg, #0b1120 0%, #050811 100%);
-        border: 1.5px solid var(--border-top);
-        border-radius: 20px;
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.25);
-    }
-    .wr-top {
-        display: flex; align-items: center; justify-content: space-between;
-        background: var(--glass-panel);
-        border: 1px solid var(--border-subtle);
-        border-top-color: var(--border-top);
-        border-radius: 12px; padding: 8px 14px;
-        white-space: nowrap;
-    }
-    .wr-brand {
-        font-family: 'Consolas', monospace; font-size: 12px; font-weight: 800;
-        color: #f8fafc; letter-spacing: 1px; white-space: nowrap;
-    }
-    .wr-telemetry { display: flex; align-items: center; gap: 6px; font-family: 'Consolas', monospace; font-size: 9.5px; }
-    .glass-pill {
-        padding: 4px 8px; border-radius: 7px; white-space: nowrap;
-        background: rgba(52, 211, 153, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); color: var(--emerald);
-    }
+/* ============ STAGE 2 - FROSTED GLASS WAR ROOM ============ */
+/* Fully opaque base + our own blurred light orbs sit BEHIND the glass, so nothing from the desktop can show through. */
+#war{display:none;position:relative;width:100%;height:100%;padding:12px;flex-direction:column;gap:9px;overflow:hidden;
+  background:var(--base);border:1px solid var(--edge-top);border-radius:30px}
+#war.show{display:flex;animation:rise .32s cubic-bezier(.2,.85,.25,1)}
+@keyframes rise{from{opacity:0;transform:scale(.965)}to{opacity:1;transform:none}}
+.orbs{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none}
+.orbs b{position:absolute;border-radius:50%;filter:blur(46px);opacity:.55;animation:drift 18s ease-in-out infinite alternate}
+.orbs b:nth-child(1){width:380px;height:380px;left:-90px;top:-80px;background:#1d4ed8}
+.orbs b:nth-child(2){width:340px;height:340px;right:-70px;top:90px;background:#7c3aed;animation-delay:-6s}
+.orbs b:nth-child(3){width:420px;height:300px;left:28%;bottom:-130px;background:#0891b2;animation-delay:-11s}
+@keyframes drift{to{transform:translate(46px,-30px) scale(1.12)}}
+#war>*:not(.orbs){position:relative;z-index:1}
+.glass{background:var(--glass);backdrop-filter:blur(26px) saturate(170%);-webkit-backdrop-filter:blur(26px) saturate(170%);
+  border:1px solid var(--edge);border-top-color:var(--edge-top);border-radius:16px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 10px 30px rgba(0,0,0,.45)}
 
-    .wr-middle {
-        display: grid; grid-template-columns: 27% 46% 27%;
-        gap: 10px; flex: 1; margin: 10px 0; min-height: 0; align-items: stretch;
-    }
-    .agent-col { display: flex; flex-direction: column; gap: 8px; justify-content: space-between; }
-    .ag-card {
-        background: var(--glass-card);
-        border: 1px solid var(--border-subtle);
-        border-top-color: var(--border-top);
-        border-radius: 13px; padding: 10px 12px; flex: 1;
-        display: flex; flex-direction: column; justify-content: center;
-        box-shadow: inset 0 1px 0 rgba(255,255,255,0.12), 0 6px 16px rgba(0,0,0,0.4);
-        transition: all 0.2s ease;
-    }
-    .ag-card.active {
-        border-color: var(--cyan);
-        background: linear-gradient(145deg, rgba(56, 189, 248, 0.20) 0%, rgba(15, 23, 42, 0.90) 100%);
-        box-shadow: 0 0 20px rgba(56, 189, 248, 0.25);
-    }
-    .ag-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; font-family: 'Consolas', monospace; }
-    .ag-name { font-size: 10.5px; font-weight: 800; color: #fff; white-space: nowrap; }
-    .ag-state { font-size: 8.5px; padding: 2px 6px; border-radius: 5px; background: rgba(255,255,255,0.08); color: #cbd5e1; }
-    .ag-task { font-size: 9.5px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;white-space:nowrap}
+.brand{font:800 12px 'Cascadia Mono','Consolas',monospace;letter-spacing:1.4px}
+.brand span{color:var(--accent)}
+.tele{display:flex;align-items:center;gap:6px;font:600 10px 'Cascadia Mono','Consolas',monospace}
+.chip{padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid var(--edge);color:var(--ink2)}
+.chip b{color:var(--ink);font-weight:700}
+.chip.ok{color:var(--emerald);border-color:rgba(52,211,153,.45);background:rgba(52,211,153,.12)}
+.chip.bad{color:var(--rose);border-color:rgba(251,113,133,.5);background:rgba(251,113,133,.12)}
+.meter{width:46px;height:6px;border-radius:3px;background:rgba(255,255,255,.12);overflow:hidden;display:inline-block;vertical-align:middle;margin-left:6px}
+.meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .06s linear}
 
-    .avatar-stage {
-        position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
-        background: radial-gradient(circle at 50% 45%, rgba(56, 189, 248, 0.12) 0%, rgba(10, 15, 28, 0.92) 75%);
-        border: 1px solid var(--border-subtle);
-        border-top-color: var(--border-top);
-        border-radius: 16px; overflow: hidden; cursor: pointer;
-        box-shadow: inset 0 1px 1px rgba(255,255,255,0.18), 0 8px 24px rgba(0,0,0,0.5);
-    }
-    #nebulaCanvas { width: 100%; height: 220px; display: block; }
-    .avatar-caption { text-align: center; padding: 4px 14px 10px; width: 100%; }
-    .av-status { font-family: 'Consolas', monospace; font-size: 11px; font-weight: 800; color: var(--cyan); letter-spacing: 1px; }
-    .av-transcript { font-size: 10.5px; color: #e2e8f0; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mid{flex:1;min-height:0;display:grid;grid-template-columns:25% 1fr 25%;gap:10px}
+.col{display:flex;flex-direction:column;gap:8px;min-height:0}
+.ag{flex:1;min-height:0;padding:10px 12px;display:flex;flex-direction:column;justify-content:center;gap:5px;transition:border-color .25s,box-shadow .25s,background .25s}
+.ag.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 0 26px color-mix(in srgb,var(--accent) 40%,transparent),inset 0 1px 0 rgba(255,255,255,.2);background:var(--glass-hi)}
+.ag-h{display:flex;align-items:center;gap:7px}
+.mono{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;font:800 11px 'Cascadia Mono','Consolas',monospace;color:#04101c;flex:none}
+.ag-n{font:800 11.5px 'Cascadia Mono','Consolas',monospace;letter-spacing:.6px}
+.ag-r{font-size:9.5px;color:var(--ink3)}
+.st{margin-left:auto;font:700 8.5px 'Cascadia Mono','Consolas',monospace;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.1);color:var(--ink2)}
+.st.on{background:var(--accent);color:#04101c}
+.ag-t{font-size:10.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ag-m{display:flex;align-items:center;gap:7px;font:600 9px 'Cascadia Mono','Consolas',monospace;color:var(--ink3)}
+.spark{flex:1;height:4px;border-radius:2px;background:rgba(255,255,255,.1);overflow:hidden}
+.spark i{display:block;height:100%;width:0;background:var(--agc,var(--cyan));transition:width .5s}
 
-    .wr-bottom { display: flex; flex-direction: column; gap: 8px; }
-    .log-box {
-        height: 76px;
-        background: #04070d;
-        border: 1px solid var(--border-subtle);
-        border-radius: 10px; padding: 7px 11px; overflow-y: auto;
-        font-family: 'Consolas', monospace; font-size: 10px; color: #bae6fd; line-height: 1.45;
-    }
-    .cmd-row { display: flex; gap: 7px; }
-    .cmd-inp {
-        flex: 1; background: #0b1120;
-        border: 1px solid var(--border-top);
-        border-radius: 10px; padding: 8px 12px; color: #fff; font-size: 11.5px; outline: none;
-    }
-    .cmd-inp:focus { border-color: var(--cyan); }
-    .cmd-btn {
-        background: linear-gradient(135deg, #0284c7 0%, #38bdf8 100%);
-        border: none; color: #020617;
-        border-radius: 10px; padding: 0 18px;
-        font-family: 'Consolas', monospace; font-weight: 800; font-size: 11px; cursor: pointer;
-    }
-    .key-inp {
-        width: 150px; background: #0b1120; border: 1px solid rgba(251, 191, 36, 0.4);
-        border-radius: 10px; padding: 8px 10px; color: var(--amber);
-        font-family: 'Consolas', monospace; font-size: 10px; outline: none;
-    }
+.stage{position:relative;overflow:hidden;cursor:pointer;display:flex;flex-direction:column;
+  background:radial-gradient(circle at 50% 44%,rgba(56,189,248,.14),rgba(6,10,20,.82) 72%)}
+#gl{flex:1;min-height:0;width:100%;display:block}
+.cap{padding:2px 14px 12px;text-align:center}
+#av-status{font:800 11.5px 'Cascadia Mono','Consolas',monospace;letter-spacing:1.2px;color:var(--accent)}
+#av-sub{font-size:11px;color:var(--ink);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#nogl{display:none;position:absolute;inset:0;place-items:center;font-size:11px;color:var(--ink2)}
+
+.route{padding:6px 12px;font:600 10px 'Cascadia Mono','Consolas',monospace;color:var(--ink2);display:flex;gap:8px;align-items:center;white-space:nowrap;overflow:hidden}
+.route .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);flex:none}
+#route-txt{color:var(--ink);overflow:hidden;text-overflow:ellipsis}
+.log{height:70px;padding:7px 11px;overflow-y:auto;font:500 10px/1.5 'Cascadia Mono','Consolas',monospace;color:#cfe8ff;background:rgba(4,7,13,.82);border-radius:12px;border:1px solid var(--edge)}
+.cmd{display:flex;gap:7px}
+.inp{flex:1;background:rgba(4,7,13,.85);border:1px solid var(--edge-top);border-radius:12px;padding:8px 12px;color:var(--ink);font-size:11.5px;outline:none;user-select:text}
+.inp:focus{border-color:var(--cyan)}
+.send{background:linear-gradient(135deg,#0ea5e9,#38bdf8);border:none;color:#03121f;border-radius:12px;padding:0 20px;font-weight:800;font-size:11px;cursor:pointer}
+.key{width:140px;background:rgba(4,7,13,.85);border:1px solid rgba(251,191,36,.45);border-radius:12px;padding:8px 10px;color:var(--amber);font:10px 'Cascadia Mono','Consolas',monospace;outline:none;user-select:text}
+::-webkit-scrollbar{width:6px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.2);border-radius:3px}
 </style>
 </head>
 <body>
 
-<div id="island-view" onclick="activateLiveMode()">
-    <div class="island-left">
-        <div class="orb-dot" id="pill-orb"></div>
-        <div class="island-text" id="pill-text">AERO // ALT+A OR SAY 'HEY AERO'</div>
-    </div>
-    <div class="wave-bars" id="pill-waves">
-        <div class="bar"></div><div class="bar"></div><div class="bar"></div><div class="bar"></div><div class="bar"></div>
-    </div>
-    <div class="island-btns">
-        <button class="g-btn warn" onclick="enterStandby(); event.stopPropagation();" title="Standby (Alt+S)">⏸</button>
-        <button class="g-btn" onclick="setExpandedMode(true); event.stopPropagation();" title="Open Glass Command Deck">⤢ DECK</button>
-        <button class="g-btn kill" onclick="killAero(); event.stopPropagation();" title="Quit (Alt+Q)">✕</button>
-    </div>
+<div id="island" class="standby" onclick="activateLive()">
+  <div class="orb" id="orb"></div>
+  <div id="pill-text">STANDBY  //  SAY 'HEY AERO' OR ALT+A</div>
+  <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i></div>
+  <div class="ibtns">
+    <button class="gb warn" title="Standby (Alt+S)" onclick="enterStandby();event.stopPropagation()">&#9208;</button>
+    <button class="gb" title="Open War Room" onclick="setExpanded(true);event.stopPropagation()">&#10530; DECK</button>
+    <button class="gb kill" title="Quit (Alt+Q)" onclick="killAero();event.stopPropagation()">&#10005;</button>
+  </div>
 </div>
 
-<div id="warroom-view">
-    <div class="wr-top">
-        <span class="wr-brand">⚡ AERO // NEURAL COMMAND DECK</span>
-        <div class="wr-telemetry">
-            <span class="glass-pill" id="provider-badge">GROQ // LLAMA-3.3-70B</span>
-            <span class="glass-pill" id="latency-badge" style="color:#38bdf8; border-color:rgba(56,189,248,0.4);">110ms</span>
-            <button class="g-btn" onclick="activateLiveMode()">🎙️ LIVE (ALT+A)</button>
-            <button class="g-btn warn" onclick="enterStandby()">⏸ STANDBY (ALT+S)</button>
-            <button class="g-btn" onclick="setExpandedMode(false)">⤡ ISLAND</button>
-            <button class="g-btn kill" onclick="killAero()">✕ QUIT (ALT+Q)</button>
-        </div>
+<div id="war">
+  <div class="orbs"><b></b><b></b><b></b></div>
+
+  <div class="glass top">
+    <span class="brand"><span>&#9679;</span> AERO // WAR ROOM</span>
+    <div class="tele">
+      <span class="chip" id="provider">GROQ // AUTO</span>
+      <span class="chip">LAT <b id="lat">--</b></span>
+      <span class="chip" id="micchip">MIC <span class="meter"><i id="meter"></i></span></span>
+      <span class="chip">UP <b id="up">0:00</b></span>
+      <button class="gb" onclick="activateLive()">LIVE &#183; ALT+A</button>
+      <button class="gb warn" onclick="enterStandby()">STANDBY &#183; ALT+S</button>
+      <button class="gb" onclick="setExpanded(false)">ISLAND</button>
+      <button class="gb kill" onclick="killAero()">&#10005;</button>
     </div>
+  </div>
 
-    <div class="wr-middle">
-        <div class="agent-col">
-            <div class="ag-card" id="card-AERO">
-                <div class="ag-head"><span class="ag-name">👑 AERO (CEO)</span><span class="ag-state" id="st-AERO">STANDBY</span></div>
-                <div class="ag-task" id="tk-AERO">Wake-Word & Live Voice Router</div>
-            </div>
-            <div class="ag-card" id="card-ATLAS">
-                <div class="ag-head"><span class="ag-name">🧠 ATLAS (CTO)</span><span class="ag-state" id="st-ATLAS">IDLE</span></div>
-                <div class="ag-task" id="tk-ATLAS">Deep Reasoning & Architecture</div>
-            </div>
-            <div class="ag-card" id="card-NOVA">
-                <div class="ag-head"><span class="ag-name">💻 NOVA (VP ENG)</span><span class="ag-state" id="st-NOVA">IDLE</span></div>
-                <div class="ag-task" id="tk-NOVA">VS Code & File Synthesis</div>
-            </div>
-        </div>
-
-        <div class="avatar-stage" onclick="activateLiveMode()">
-            <canvas id="nebulaCanvas" width="380" height="220"></canvas>
-            <div class="avatar-caption">
-                <div class="av-status" id="av-status">STANDBY // PRESS ALT+A OR CLICK CORE</div>
-                <div class="av-transcript" id="av-transcript">Alt+A: Live Listen | Alt+S: Standby | Alt+Q: Quit</div>
-            </div>
-        </div>
-
-        <div class="agent-col">
-            <div class="ag-card" id="card-SENTINEL">
-                <div class="ag-head"><span class="ag-name">🛡️ SENTINEL (SECOPS)</span><span class="ag-state" id="st-SENTINEL">IDLE</span></div>
-                <div class="ag-task" id="tk-SENTINEL">PowerShell & Git Auditing</div>
-            </div>
-            <div class="ag-card" id="card-PULSE">
-                <div class="ag-head"><span class="ag-name">🌐 PULSE (DOM UIA)</span><span class="ag-state" id="st-PULSE">IDLE</span></div>
-                <div class="ag-task" id="tk-PULSE">YouTube & Live DOM Tree Clicker</div>
-            </div>
-            <div class="ag-card" id="card-VIBE">
-                <div class="ag-head"><span class="ag-name">🎛️ VIBE (OS & MEDIA)</span><span class="ag-state" id="st-VIBE">IDLE</span></div>
-                <div class="ag-task" id="tk-VIBE">Spotify, Safe Tabs & Hardware</div>
-            </div>
-        </div>
+  <div class="mid">
+    <div class="col" id="colL"></div>
+    <div class="glass stage" onclick="activateLive()">
+      <canvas id="gl"></canvas>
+      <div id="nogl">WebGL unavailable - avatar disabled</div>
+      <div class="cap"><div id="av-status">STANDBY</div><div id="av-sub"></div></div>
     </div>
+    <div class="col" id="colR"></div>
+  </div>
 
-    <div class="wr-bottom">
-        <div class="log-box" id="log-box"></div>
-        <div class="cmd-row">
-            <input type="text" class="cmd-inp" id="cmd-inp" placeholder="Ask anything or issue an OS directive..." onkeydown="if(event.key==='Enter') sendTextCmd()">
-            <button class="cmd-btn" onclick="sendTextCmd()">SEND</button>
-            <input type="password" class="key-inp" id="groq-key-inp" placeholder="Update gsk_ Key" onkeydown="if(event.key==='Enter') saveGroqKey()">
-        </div>
-    </div>
+  <div class="glass route"><span class="dot"></span><span>ORCHESTRATOR</span><span id="route-txt">idle</span></div>
+  <div class="log" id="log"></div>
+  <div class="cmd">
+    <input class="inp" id="cmd" placeholder="Ask anything or issue an OS directive..." onkeydown="if(event.key==='Enter')sendCmd()">
+    <button class="send" onclick="sendCmd()">SEND</button>
+    <input class="key" id="key" type="password" placeholder="Update gsk_ key" onkeydown="if(event.key==='Enter')saveKey()">
+  </div>
 </div>
 
 <script>
-    const canvas = document.getElementById("nebulaCanvas");
-    const ctx = canvas.getContext("2d");
-    let avatarMode = "STANDBY";
-    const N = 700, pts = [], golden = Math.PI * (3 - Math.sqrt(5));
-    for (let i = 0; i < N; i++) {
-        const y = 1 - (i / (N - 1)) * 2, r = Math.sqrt(1 - y * y), theta = golden * i;
-        pts.push({ bx: Math.cos(theta) * r, by: y, bz: Math.sin(theta) * r });
-    }
-    let t = 0;
-    function render3D() {
-        requestAnimationFrame(render3D);
-        if (document.getElementById("warroom-view").style.display === "none") return;
-        const w = canvas.width, h = canvas.height;
-        ctx.clearRect(0, 0, w, h);
+/* ---------- agents ---------- */
+const AGENTS=[
+  ['AERO','A','#38bdf8','CEO // voice router'],['ATLAS','T','#c084fc','CTO // LLM core'],['NOVA','N','#34d399','VP Eng // VS Code'],
+  ['SENTINEL','S','#fb7185','SecOps // PowerShell'],['PULSE','P','#fbbf24','Vision // DOM + UIA'],['VIBE','V','#f472b6','Media // Spotify + OS']];
+const $=id=>document.getElementById(id);
+AGENTS.forEach(([n,m,c,r],i)=>{
+  $(i<3?'colL':'colR').insertAdjacentHTML('beforeend',
+  `<div class="glass ag" id="card-${n}" style="--agc:${c}">
+     <div class="ag-h"><div class="mono" style="background:${c}">${m}</div>
+       <div><div class="ag-n">${n}</div><div class="ag-r">${r}</div></div><span class="st" id="st-${n}">IDLE</span></div>
+     <div class="ag-t" id="tk-${n}">--</div>
+     <div class="ag-m"><span id="rn-${n}">0 runs</span><div class="spark"><i id="sp-${n}"></i></div><span id="ms-${n}">--</span></div>
+   </div>`);
+});
 
-        let speed = 0.015, amp = 0.05, rgb = "56, 189, 248";
-        if (avatarMode === "LISTENING") { speed = 0.035; amp = 0.16; rgb = "52, 211, 153"; }
-        else if (avatarMode === "THINKING") { speed = 0.065; amp = 0.24; rgb = "251, 191, 36"; }
-        else if (avatarMode === "SPEAKING") { speed = 0.045; amp = 0.28; rgb = "192, 132, 252"; }
+/* ---------- state ---------- */
+const COL={STANDBY:[0.22,0.74,0.97],LISTENING:[0.20,0.83,0.60],THINKING:[0.98,0.75,0.14],SPEAKING:[0.75,0.52,0.99]};
+let mode='STANDBY', micLevel=0, shownLevel=0, cur=[...COL.STANDBY], lastMs={};
 
-        t += speed;
-        const cosY = Math.cos(t), sinY = Math.sin(t), cosX = Math.cos(t * 0.6), sinX = Math.sin(t * 0.6), R = 75;
+window.setLevel=v=>{micLevel=v;};
 
-        // Ambient core glow
-        const grad = ctx.createRadialGradient(w/2, h/2, 5, w/2, h/2, R * 1.3);
-        grad.addColorStop(0, `rgba(${rgb}, 0.22)`);
-        grad.addColorStop(1, "rgba(0, 0, 0, 0)");
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
+function setExpanded(x){
+  show(x);
+  if(window.pywebview&&pywebview.api)pywebview.api.set_expanded(x);
+}
+function show(x){
+  $('island').style.display=x?'none':'flex';
+  const w=$('war');
+  if(x){w.style.display='flex';w.classList.remove('show');void w.offsetWidth;w.classList.add('show');}
+  else{w.style.display='none';w.classList.remove('show');}
+}
+const api=(f,...a)=>{if(window.pywebview&&pywebview.api)pywebview.api[f](...a);};
+const activateLive=()=>api('activate_listening'), enterStandby=()=>api('enter_standby'), killAero=()=>api('kill_aero');
+function sendCmd(){const i=$('cmd'),v=i.value.trim();if(!v)return;i.value='';api('submit_text',v);}
+function saveKey(){const i=$('key'),v=i.value.trim();if(!v)return;i.value='';i.placeholder='Key saved';api('save_key',v);}
+const rgb=c=>`rgb(${c.map(v=>Math.round(v*255)).join(',')})`;
 
-        for (let i = 0; i < N; i++) {
-            const p = pts[i], wave = 1 + Math.sin(t * 5 + p.bx * 4 + p.by * 4) * amp;
-            let x = p.bx * R * wave, y = p.by * R * wave, z = p.bz * R * wave;
-            let x1 = x * cosY - z * sinY, z1 = z * cosY + x * sinY;
-            let y1 = y * cosX - z1 * sinX, z2 = z1 * cosX + y * sinX;
-            const scale = 240 / (240 + z2), sx = w / 2 + x1 * scale, sy = h / 2 + y1 * scale;
-            const alpha = Math.max(0.2, Math.min(1, (z2 + R) / (2 * R)));
-            ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(2)})`;
-            ctx.beginPath(); ctx.arc(sx, sy, Math.max(1.1, 2.2 * scale), 0, Math.PI * 2); ctx.fill();
-        }
-    }
-    render3D();
+window.syncStateFromPython=function(s){
+  if(typeof s.expanded==='boolean'&&(($('war').style.display==='flex')!==s.expanded))show(s.expanded);
+  mode=s.mode||'STANDBY';
+  const c=rgb(COL[mode]||COL.STANDBY);
+  document.documentElement.style.setProperty('--accent',c);
+  $('island').classList.toggle('standby',mode==='STANDBY');
+  $('pill-text').textContent=s.pill_text||'AERO';
+  $('av-status').textContent=s.status_title||mode;
+  $('av-sub').textContent=s.subtitle||'';
+  if(s.provider)$('provider').textContent=s.provider;
+  if(s.latency_ms)$('lat').textContent=s.latency_ms+'ms';
+  $('micchip').className='chip '+(s.mic_ok===false?'bad':'');
+  if(typeof s.uptime==='number'){const m=Math.floor(s.uptime/60),r=s.uptime%60;$('up').textContent=m+':'+String(r).padStart(2,'0');}
+  if(s.route)$('route-txt').textContent=s.route;
+  if(s.agents)for(const[n,a]of Object.entries(s.agents)){
+    const st=$('st-'+n);if(!st)continue;
+    st.textContent=a.status;$('tk-'+n).textContent=a.task;
+    $('rn-'+n).textContent=a.runs+(a.runs===1?' run':' runs');
+    $('ms-'+n).textContent=a.last_ms?a.last_ms+'ms':'--';
+    $('sp-'+n).style.width=Math.min(100,(a.last_ms||0)/20)+'%';
+    const on=['EXECUTING','LISTENING','SPEAKING','THINKING'].includes(a.status);
+    st.classList.toggle('on',on);$('card-'+n).classList.toggle('active',on);
+  }
+  if(s.logs){const l=$('log');l.innerHTML=s.logs.map(x=>x.replace(/</g,'&lt;')).join('<br>');l.scrollTop=l.scrollHeight;}
+};
 
-    setInterval(() => {
-        const bars = document.querySelectorAll("#pill-waves .bar");
-        bars.forEach(b => {
-            b.style.height = (avatarMode !== "STANDBY" ? (4 + Math.floor(Math.random() * 13)) : 4) + "px";
-        });
-    }, 90);
+/* island equaliser */
+const bars=[...document.querySelectorAll('#bars i')];
+setInterval(()=>{
+  const on=mode!=='STANDBY';
+  bars.forEach((b,i)=>{b.style.height=(on?4+Math.round((0.25+Math.random()*0.75)*(6+shownLevel*22)):4)+'px';});
+  $('orb').style.background=rgb(COL[mode]||COL.STANDBY);
+},80);
 
-    function setExpandedMode(expand) {
-        document.getElementById("island-view").style.display = expand ? "none" : "flex";
-        document.getElementById("warroom-view").style.display = expand ? "flex" : "none";
-        if (window.pywebview && window.pywebview.api) window.pywebview.api.set_expanded(expand);
-    }
-    function activateLiveMode() {
-        if (window.pywebview && window.pywebview.api) window.pywebview.api.activate_listening();
-    }
-    function enterStandby() {
-        if (window.pywebview && window.pywebview.api) window.pywebview.api.enter_standby();
-    }
-    function sendTextCmd() {
-        const inp = document.getElementById("cmd-inp"), val = inp.value.trim();
-        if (!val) return; inp.value = "";
-        if (window.pywebview && window.pywebview.api) window.pywebview.api.submit_text(val);
-    }
-    function saveGroqKey() {
-        const inp = document.getElementById("groq-key-inp"), k = inp.value.trim();
-        if (!k) return; inp.value = ""; inp.placeholder = "✅ Key Active!";
-        if (window.pywebview && window.pywebview.api) window.pywebview.api.save_key(k);
-    }
-    function killAero() {
-        if (window.pywebview && window.pywebview.api) window.pywebview.api.kill_aero();
-    }
+/* ================= WebGL reactive avatar ================= */
+const canvas=$('gl');
+const gl=canvas.getContext('webgl',{antialias:true,alpha:true,premultipliedAlpha:false,powerPreference:'high-performance'});
+if(!gl){$('nogl').style.display='grid';}
+else{
+  const VS=`
+  attribute vec4 aPos; uniform float uTime,uLevel,uAspect,uDpr; uniform vec2 uRot;
+  varying float vD; varying float vK;
+  float h(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
+  float n3(vec3 x){vec3 i=floor(x),f=fract(x);f=f*f*(3.-2.*f);
+    return mix(mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
+               mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}
+  void main(){
+    vec3 p=aPos.xyz; float k=aPos.w;
+    float n=n3(p*2.4+vec3(0.,uTime*.55,uTime*.35));
+    float r=1.;
+    if(k<.5){ r=1.+.07*sin(uTime*1.6+p.y*5.)+(n-.5)*(.18+uLevel*1.1)+uLevel*.16; }
+    else    { r=1.32+.2*k+(n-.5)*uLevel*.35; }
+    vec3 q=p*r;
+    float cy=cos(uRot.x),sy=sin(uRot.x); q=vec3(cy*q.x+sy*q.z,q.y,-sy*q.x+cy*q.z);
+    float cx=cos(uRot.y),sx=sin(uRot.y); q=vec3(q.x,cx*q.y-sx*q.z,sx*q.y+cx*q.z);
+    float persp=3.4/(3.4-q.z);
+    vec2 xy=q.xy*persp*.36; xy.x/=uAspect;
+    gl_Position=vec4(xy,-q.z*.1,1.);
+    gl_PointSize=(k<.5?2.6:1.9)*persp*uDpr*(1.+uLevel*.9);
+    vD=q.z; vK=k;
+  }`;
+  const FS=`
+  precision mediump float; uniform vec3 uCol; uniform float uLevel; varying float vD; varying float vK;
+  void main(){
+    float d=length(gl_PointCoord-.5); if(d>.5)discard;
+    float a=smoothstep(.5,.05,d);
+    float depth=clamp((vD+1.7)/3.4,0.,1.);
+    vec3 c=mix(uCol*.45,uCol*1.25+vec3(.12),depth);
+    gl_FragColor=vec4(c,a*(.35+.65*depth)*(vK<.5?1.:.7));
+  }`;
+  const QVS=`attribute vec2 a; varying vec2 v; void main(){v=a;gl_Position=vec4(a,0.,1.);}`;
+  const QFS=`
+  precision mediump float; varying vec2 v; uniform vec3 uCol; uniform float uLevel,uAspect,uTime;
+  void main(){
+    vec2 p=v; p.x*=uAspect; float r=length(p);
+    float core=exp(-r*r*7.)*(.55+uLevel*.9);
+    float halo=exp(-r*r*2.2)*.22;
+    float rim=smoothstep(.62,.55,r)*smoothstep(.40,.58,r)*.18;      /* soft fresnel shell */
+    vec3 c=uCol*(core+halo+rim)+vec3(1.,.95,.9)*core*.35;
+    gl_FragColor=vec4(c,clamp(core+halo+rim,0.,.9));
+  }`;
+  const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
+    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;};
+  const prog=(v,f)=>{const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,v));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);return p;};
+  const P=prog(VS,FS), Q=prog(QVS,QFS);
 
-    window.syncStateFromPython = function(s) {
-        if (typeof s.expanded === "boolean") {
-            document.getElementById("island-view").style.display = s.expanded ? "none" : "flex";
-            document.getElementById("warroom-view").style.display = s.expanded ? "flex" : "none";
-        }
-        avatarMode = s.mode || "STANDBY";
-        const colorMap = { "STANDBY": "#38bdf8", "LISTENING": "#34d399", "THINKING": "#fbbf24", "SPEAKING": "#c084fc" };
-        const col = colorMap[avatarMode] || "#38bdf8";
+  /* geometry: 5200-point fibonacci shell + 3 tilted orbital rings (w = kind) */
+  const N=5200, R=[], g=Math.PI*(3-Math.sqrt(5));
+  for(let i=0;i<N;i++){const y=1-2*(i+.5)/N,r=Math.sqrt(1-y*y),t=g*i;R.push(Math.cos(t)*r,y,Math.sin(t)*r,0);}
+  [[1,.5,0],[2,-.9,.6],[3,1.3,-.4]].forEach(([k,tx,tz])=>{
+    for(let i=0;i<520;i++){const a=i/520*Math.PI*2;let x=Math.cos(a),y=0,z=Math.sin(a);
+      let y1=y*Math.cos(tx)-z*Math.sin(tx),z1=y*Math.sin(tx)+z*Math.cos(tx);
+      let x2=x*Math.cos(tz)-y1*Math.sin(tz),y2=x*Math.sin(tz)+y1*Math.cos(tz);R.push(x2,y2,z1,k);}
+  });
+  const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(R),gl.STATIC_DRAW);
+  const cnt=R.length/4;
+  const qb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  const U=(p,n)=>gl.getUniformLocation(p,n);
+  const uP={t:U(P,'uTime'),l:U(P,'uLevel'),a:U(P,'uAspect'),d:U(P,'uDpr'),r:U(P,'uRot'),c:U(P,'uCol')};
+  const uQ={t:U(Q,'uTime'),l:U(Q,'uLevel'),a:U(Q,'uAspect'),c:U(Q,'uCol')};
+  const aP=gl.getAttribLocation(P,'aPos'), aQ=gl.getAttribLocation(Q,'a');
+  gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);gl.clearColor(0,0,0,0);
 
-        document.getElementById("pill-orb").style.background = col;
-        document.getElementById("pill-orb").style.boxShadow = `0 0 12px ${col}`;
-        document.getElementById("pill-text").innerText = s.pill_text || "AERO";
-        document.getElementById("av-status").innerText = s.status_title || avatarMode;
-        document.getElementById("av-status").style.color = col;
-        document.getElementById("av-transcript").innerText = s.subtitle || "";
-
-        if (s.provider) document.getElementById("provider-badge").innerText = s.provider;
-        if (s.latency_ms) document.getElementById("latency-badge").innerText = `${s.latency_ms}ms`;
-
-        if (s.agents) {
-            for (const [ag, info] of Object.entries(s.agents)) {
-                const stEl = document.getElementById(`st-${ag}`), tkEl = document.getElementById(`tk-${ag}`), cdEl = document.getElementById(`card-${ag}`);
-                if (stEl && tkEl && cdEl) {
-                    stEl.innerText = info.status; tkEl.innerText = info.task;
-                    cdEl.classList.toggle("active", ["EXECUTING", "LISTENING", "SPEAKING"].includes(info.status));
-                }
-            }
-        }
-        if (s.logs) {
-            const lb = document.getElementById("log-box");
-            lb.innerHTML = s.logs.join("<br>"); lb.scrollTop = lb.scrollHeight;
-        }
-    };
+  let W=0,H=0,yaw=0,pitch=.25,t0=performance.now();
+  function resize(){
+    const d=Math.min(window.devicePixelRatio||1,2),w=Math.max(2,canvas.clientWidth*d|0),h=Math.max(2,canvas.clientHeight*d|0);
+    if(w!==W||h!==H){W=canvas.width=w;H=canvas.height=h;gl.viewport(0,0,w,h);} return d;
+  }
+  function frame(now){
+    requestAnimationFrame(frame);
+    if($('war').style.display!=='flex')return;                 /* no GPU work while the island is showing */
+    const dpr=resize(), t=(now-t0)/1000;
+    /* target energy per state: real mic level when listening, synthetic voice envelope when speaking */
+    let tgt;
+    if(mode==='LISTENING')tgt=Math.min(1,micLevel*1.3);
+    else if(mode==='SPEAKING')tgt=.35+.3*Math.abs(Math.sin(t*9.)*Math.sin(t*3.7+1.)) + .15*Math.random();
+    else if(mode==='THINKING')tgt=.3+.22*Math.sin(t*6.);
+    else tgt=.05+.03*Math.sin(t*1.4);
+    shownLevel+=(tgt-shownLevel)*(tgt>shownLevel?.35:.12);
+    const tc=COL[mode]||COL.STANDBY;for(let i=0;i<3;i++)cur[i]+=(tc[i]-cur[i])*.08;
+    const spin=mode==='THINKING'?.9:mode==='SPEAKING'?.55:mode==='LISTENING'?.4:.18;
+    yaw+=spin*.016;pitch=.25+.12*Math.sin(t*.5);
+    const asp=W/H;
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.useProgram(Q);gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.enableVertexAttribArray(aQ);gl.vertexAttribPointer(aQ,2,gl.FLOAT,false,0,0);
+    gl.uniform1f(uQ.t,t);gl.uniform1f(uQ.l,shownLevel);gl.uniform1f(uQ.a,asp);gl.uniform3fv(uQ.c,cur);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);gl.disableVertexAttribArray(aQ);
+    gl.useProgram(P);gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.enableVertexAttribArray(aP);gl.vertexAttribPointer(aP,4,gl.FLOAT,false,0,0);
+    gl.uniform1f(uP.t,t);gl.uniform1f(uP.l,shownLevel);gl.uniform1f(uP.a,asp);gl.uniform1f(uP.d,dpr);
+    gl.uniform2f(uP.r,yaw,pitch);gl.uniform3fv(uP.c,cur);
+    gl.drawArrays(gl.POINTS,0,cnt);gl.disableVertexAttribArray(aP);
+  }
+  requestAnimationFrame(frame);
+}
 </script>
 </body>
 </html>
