@@ -1,7 +1,8 @@
-﻿.env
+.env
 venv/
 __pycache__/
 *.pyc
 tts_*.mp3
 aero.pid
 aero_runtime.log
+powershell.bat
