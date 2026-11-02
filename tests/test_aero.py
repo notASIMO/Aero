@@ -163,6 +163,7 @@ def test_own_tts_echo_is_dropped(m):
 @pytest.mark.parametrize("text,ok,rest", [
     ("Hey Aero play sapphire", True, "play sapphire"), ("Jarvis, open YouTube", True, "open YouTube"),
     ("aero", True, ""), ("Hey arrow what's up", True, "what's up"),
+    ("Hey hey hey hey hey aro standby", True, "standby"),
     ("the arrow flew past", False, ""), ("I think the hero won", False, ""), ("play some music", False, "")])
 def test_wake_word(m, text, ok, rest):
     assert m.find_wake(text) == (ok, rest)

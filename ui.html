@@ -5,107 +5,159 @@
 <title>AeroOS_v8_GlassDeck</title>
 <style>
 :root{
-  --base:#05080f; --ink:#f4f7fb; --ink2:#c3cde0; --ink3:#8b98b2;
-  --cyan:#38bdf8; --emerald:#34d399; --violet:#c084fc; --amber:#fbbf24; --rose:#fb7185;
-  --accent:var(--cyan);
-  --glass:rgba(13,19,36,.66); --glass-hi:rgba(24,34,62,.72);
-  --edge:rgba(255,255,255,.14); --edge-top:rgba(255,255,255,.34);
+  --base:#03060c; --base-trans:rgba(3,6,12,0.88);
+  --ink:#f4f7fb; --ink2:#c3cde0; --ink3:#8b98b2;
+  --cyan:#00f0ff; --cyan-glow:rgba(0,240,255,0.4);
+  --emerald:#00ffaa; --emerald-glow:rgba(0,255,170,0.4);
+  --violet:#b55fe6; --violet-glow:rgba(181,95,230,0.4);
+  --amber:#ffb700; --amber-glow:rgba(255,183,0,0.4);
+  --rose:#ff3366;
+  --accent:var(--cyan); --accent-glow:var(--cyan-glow);
+  --glass:rgba(10,16,30,.78); --glass-hi:rgba(18,28,52,.86);
+  --edge:rgba(0,240,255,.18); --edge-top:rgba(255,255,255,.36);
 }
 *{box-sizing:border-box;margin:0;padding:0;user-select:none;font-family:'Segoe UI Variable','Segoe UI',system-ui,sans-serif}
 html,body{width:100%;height:100%;overflow:hidden;background:var(--base);color:var(--ink)}
 button{font-family:'Cascadia Mono','Consolas',monospace}
 
-/* ============ STAGE 1 - DYNAMIC ISLAND ============ */
+/* ============ STAGE 1 - DYNAMIC ISLAND (J.A.R.V.I.S. MINI HUD) ============ */
 #island{
-  display:flex;align-items:center;gap:10px;width:100%;height:100%;padding:0 12px 0 16px;cursor:pointer;
-  background:linear-gradient(180deg,rgba(18,26,46,.96),rgba(7,11,20,.98));
+  display:flex;align-items:center;gap:12px;width:100%;height:100%;padding:0 14px 0 16px;cursor:pointer;
+  background:linear-gradient(180deg,rgba(14,22,40,.96),rgba(4,8,16,.98));
   border:1px solid var(--edge-top);border-radius:999px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.28),inset 0 -8px 18px rgba(56,189,248,.05);
-  transition:background .5s ease,border-color .5s ease,filter .5s ease;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.32),0 8px 24px rgba(0,0,0,.6),inset 0 -8px 20px rgba(0,240,255,.08);
+  transition:all .4s cubic-bezier(.16,1,.3,1);
 }
-#island.standby{background:linear-gradient(180deg,rgba(18,26,46,.55),rgba(7,11,20,.62));border-color:rgba(255,255,255,.16);filter:saturate(.8)}
-#island.standby .orb{animation:breathe 3.2s ease-in-out infinite}
-.orb{width:10px;height:10px;border-radius:50%;flex:none;background:var(--accent);box-shadow:0 0 12px var(--accent);transition:background .3s,box-shadow .3s}
-@keyframes breathe{0%,100%{opacity:.45;transform:scale(.85)}50%{opacity:1;transform:scale(1.15)}}
-#pill-text{flex:1;min-width:0;font:700 11px 'Cascadia Mono','Consolas',monospace;letter-spacing:.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
-#island.standby #pill-text{color:var(--ink2);font-weight:600}
-.bars{display:flex;align-items:center;gap:3px;height:18px;flex:none}
-.bars i{display:block;width:2.5px;height:4px;border-radius:2px;background:var(--accent);transition:height .07s linear,background .3s}
-.ibtns{display:flex;gap:5px;flex:none}
-.gb{background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);color:var(--ink);border-radius:999px;padding:4px 10px;font-size:10px;font-weight:700;cursor:pointer;transition:all .15s;white-space:nowrap}
-.gb:hover{background:rgba(56,189,248,.26);border-color:var(--cyan)}
-.gb.warn:hover{background:rgba(251,191,36,.25);border-color:var(--amber);color:var(--amber)}
-.gb.kill:hover{background:rgba(251,113,133,.28);border-color:var(--rose);color:var(--rose)}
+#island.standby{
+  background:linear-gradient(180deg,rgba(14,22,40,.6),rgba(4,8,16,.68));
+  border-color:rgba(0,240,255,.22);filter:saturate(.85);
+}
+#island:hover{border-color:var(--cyan);box-shadow:0 0 20px var(--cyan-glow),inset 0 1px 0 rgba(255,255,255,.45)}
 
-/* ============ STAGE 2 - FROSTED GLASS WAR ROOM ============ */
-/* Fully opaque base + our own blurred light orbs sit BEHIND the glass, so nothing from the desktop can show through. */
-#war{display:none;position:relative;width:100%;height:100%;padding:12px;flex-direction:column;gap:9px;overflow:hidden;
-  background:var(--base);border:1px solid var(--edge-top);border-radius:30px}
+/* Mini Arc Reactor Core */
+.mini-reactor{position:relative;width:18px;height:18px;flex:none;display:grid;place-items:center}
+.mini-reactor .core{width:8px;height:8px;border-radius:50%;background:#fff;box-shadow:0 0 10px var(--accent),0 0 18px var(--accent);transition:all .3s}
+.mini-reactor .ring{position:absolute;inset:0;border:1.5px dashed var(--accent);border-radius:50%;opacity:.75;animation:spin 8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#island.standby .mini-reactor .core{animation:breathe 3s ease-in-out infinite}
+@keyframes breathe{0%,100%{opacity:.5;transform:scale(.85)}50%{opacity:1;transform:scale(1.18)}}
+
+#pill-text{flex:1;min-width:0;font:800 11.5px 'Cascadia Mono','Consolas',monospace;letter-spacing:.6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+#island.standby #pill-text{color:var(--ink2);font-weight:600}
+
+.bars{display:flex;align-items:center;gap:3px;height:18px;flex:none}
+.bars i{display:block;width:2.5px;height:4px;border-radius:2px;background:var(--accent);box-shadow:0 0 6px var(--accent-glow);transition:height .07s linear,background .3s}
+
+.ibtns{display:flex;gap:6px;flex:none}
+.gb{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.2);color:var(--ink);border-radius:999px;padding:4px 10px;font-size:10px;font-weight:800;letter-spacing:.4px;cursor:pointer;transition:all .15s;white-space:nowrap}
+.gb:hover{background:var(--cyan-glow);border-color:var(--cyan);color:#fff;box-shadow:0 0 12px var(--cyan-glow)}
+.gb.warn:hover{background:var(--amber-glow);border-color:var(--amber);color:var(--amber)}
+.gb.kill:hover{background:rgba(255,51,102,.3);border-color:var(--rose);color:var(--rose)}
+
+/* ============ STAGE 2 - FROSTED GLASS J.A.R.V.I.S. WAR ROOM ============ */
+#war{display:none;position:relative;width:100%;height:100%;padding:14px;flex-direction:column;gap:10px;overflow:hidden;
+  background:var(--base-trans);border:1px solid var(--edge-top);border-radius:28px;
+  box-shadow:0 25px 60px rgba(0,0,0,.85),inset 0 1px 0 rgba(255,255,255,.25)}
 #war.show{display:flex;animation:rise .32s cubic-bezier(.2,.85,.25,1)}
 @keyframes rise{from{opacity:0;transform:scale(.965)}to{opacity:1;transform:none}}
+
+/* Deep ambient background lights */
 .orbs{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none}
-.orbs b{position:absolute;border-radius:50%;filter:blur(46px);opacity:.55;animation:drift 18s ease-in-out infinite alternate}
-.orbs b:nth-child(1){width:380px;height:380px;left:-90px;top:-80px;background:#1d4ed8}
-.orbs b:nth-child(2){width:340px;height:340px;right:-70px;top:90px;background:#7c3aed;animation-delay:-6s}
-.orbs b:nth-child(3){width:420px;height:300px;left:28%;bottom:-130px;background:#0891b2;animation-delay:-11s}
-@keyframes drift{to{transform:translate(46px,-30px) scale(1.12)}}
+.orbs b{position:absolute;border-radius:50%;filter:blur(52px);opacity:.6;animation:drift 16s ease-in-out infinite alternate}
+.orbs b:nth-child(1){width:420px;height:420px;left:-100px;top:-90px;background:#0055ff}
+.orbs b:nth-child(2){width:380px;height:380px;right:-80px;top:80px;background:#7700ff;animation-delay:-5s}
+.orbs b:nth-child(3){width:450px;height:340px;left:26%;bottom:-140px;background:#00ddff;animation-delay:-10s}
+@keyframes drift{to{transform:translate(40px,-25px) scale(1.15)}}
 #war>*:not(.orbs){position:relative;z-index:1}
-.glass{background:var(--glass);backdrop-filter:blur(26px) saturate(170%);-webkit-backdrop-filter:blur(26px) saturate(170%);
-  border:1px solid var(--edge);border-top-color:var(--edge-top);border-radius:16px;
-  box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 10px 30px rgba(0,0,0,.45)}
 
-.top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;white-space:nowrap}
-.brand{font:800 12px 'Cascadia Mono','Consolas',monospace;letter-spacing:1.4px}
-.brand span{color:var(--accent)}
-.tele{display:flex;align-items:center;gap:6px;font:600 10px 'Cascadia Mono','Consolas',monospace}
-.chip{padding:4px 9px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid var(--edge);color:var(--ink2)}
-.chip b{color:var(--ink);font-weight:700}
-.chip.ok{color:var(--emerald);border-color:rgba(52,211,153,.45);background:rgba(52,211,153,.12)}
-.chip.bad{color:var(--rose);border-color:rgba(251,113,133,.5);background:rgba(251,113,133,.12)}
-.meter{width:46px;height:6px;border-radius:3px;background:rgba(255,255,255,.12);overflow:hidden;display:inline-block;vertical-align:middle;margin-left:6px}
-.meter i{display:block;height:100%;width:0;background:var(--accent);transition:width .06s linear}
+.glass{background:var(--glass);backdrop-filter:blur(28px) saturate(180%);-webkit-backdrop-filter:blur(28px) saturate(180%);
+  border:1px solid var(--edge);border-top-color:var(--edge-top);border-radius:18px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.18),0 12px 36px rgba(0,0,0,.55)}
 
-.mid{flex:1;min-height:0;display:grid;grid-template-columns:25% 1fr 25%;gap:10px}
+/* Top Stark HUD Bar */
+.top{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;white-space:nowrap}
+.brand{font:900 13px 'Cascadia Mono','Consolas',monospace;letter-spacing:1.8px;display:flex;align-items:center;gap:8px}
+.brand .arc-dot{width:9px;height:9px;border-radius:50%;background:#fff;box-shadow:0 0 8px var(--accent),0 0 14px var(--accent)}
+.brand span.title{color:var(--ink)}
+.brand span.sub{color:var(--accent);font-weight:700}
+.tele{display:flex;align-items:center;gap:7px;font:700 10px 'Cascadia Mono','Consolas',monospace}
+.chip{padding:4px 10px;border-radius:999px;background:rgba(255,255,255,.07);border:1px solid var(--edge);color:var(--ink2)}
+.chip b{color:var(--ink);font-weight:800}
+.chip.ok{color:var(--emerald);border-color:rgba(0,255,170,.4);background:rgba(0,255,170,.12)}
+.chip.bad{color:var(--rose);border-color:rgba(255,51,102,.5);background:rgba(255,51,102,.14)}
+.meter{width:46px;height:6px;border-radius:3px;background:rgba(255,255,255,.14);overflow:hidden;display:inline-block;vertical-align:middle;margin-left:6px}
+.meter i{display:block;height:100%;width:0;background:var(--accent);box-shadow:0 0 6px var(--accent);transition:width .06s linear}
+
+/* Middle Layout: Agents + Arc Reactor Stage */
+.mid{flex:1;min-height:0;display:grid;grid-template-columns:26% 1fr 26%;gap:10px}
 .col{display:flex;flex-direction:column;gap:8px;min-height:0}
-.ag{flex:1;min-height:0;padding:10px 12px;display:flex;flex-direction:column;justify-content:center;gap:5px;transition:border-color .25s,box-shadow .25s,background .25s}
-.ag.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 0 26px color-mix(in srgb,var(--accent) 40%,transparent),inset 0 1px 0 rgba(255,255,255,.2);background:var(--glass-hi)}
-.ag-h{display:flex;align-items:center;gap:7px}
-.mono{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;font:800 11px 'Cascadia Mono','Consolas',monospace;color:#04101c;flex:none}
-.ag-n{font:800 11.5px 'Cascadia Mono','Consolas',monospace;letter-spacing:.6px}
-.ag-r{font-size:9.5px;color:var(--ink3)}
-.st{margin-left:auto;font:700 8.5px 'Cascadia Mono','Consolas',monospace;padding:2px 7px;border-radius:999px;background:rgba(255,255,255,.1);color:var(--ink2)}
-.st.on{background:var(--accent);color:#04101c}
-.ag-t{font-size:10.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ag-m{display:flex;align-items:center;gap:7px;font:600 9px 'Cascadia Mono','Consolas',monospace;color:var(--ink3)}
-.spark{flex:1;height:4px;border-radius:2px;background:rgba(255,255,255,.1);overflow:hidden}
-.spark i{display:block;height:100%;width:0;background:var(--agc,var(--cyan));transition:width .5s}
 
+/* Agent Telemetry Card */
+.ag{flex:1;min-height:0;padding:10px 12px;display:flex;flex-direction:column;justify-content:center;gap:5px;
+  background:rgba(8,14,26,.72);border:1px solid rgba(255,255,255,.09);border-radius:14px;
+  transition:all .25s ease}
+.ag.active{
+  border-color:var(--accent);
+  box-shadow:0 0 0 1px var(--accent),0 0 24px color-mix(in srgb,var(--accent) 35%,transparent),inset 0 1px 0 rgba(255,255,255,.3);
+  background:var(--glass-hi);transform:scale(1.01);
+}
+.ag-h{display:flex;align-items:center;gap:8px}
+.mono{width:22px;height:22px;border-radius:7px;display:grid;place-items:center;font:900 11px 'Cascadia Mono','Consolas',monospace;color:#04101c;flex:none}
+.ag-n{font:900 12px 'Cascadia Mono','Consolas',monospace;letter-spacing:.6px}
+.ag-r{font-size:9.5px;color:var(--ink3);letter-spacing:.2px}
+.st{margin-left:auto;font:800 8.5px 'Cascadia Mono','Consolas',monospace;padding:2px 8px;border-radius:999px;background:rgba(255,255,255,.1);color:var(--ink2)}
+.st.on{background:var(--accent);color:#030812;box-shadow:0 0 8px var(--accent)}
+.ag-t{font-size:10.5px;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ag-m{display:flex;align-items:center;gap:7px;font:700 9px 'Cascadia Mono','Consolas',monospace;color:var(--ink3)}
+.spark{flex:1;height:4px;border-radius:2px;background:rgba(255,255,255,.1);overflow:hidden}
+.spark i{display:block;height:100%;width:0;background:var(--agc,var(--cyan));box-shadow:0 0 6px var(--agc,var(--cyan));transition:width .4s}
+
+/* Central Stage (3D Arc Reactor Holographic HUD) */
 .stage{position:relative;overflow:hidden;cursor:pointer;display:flex;flex-direction:column;
-  background:radial-gradient(circle at 50% 44%,rgba(56,189,248,.14),rgba(6,10,20,.82) 72%)}
+  background:radial-gradient(circle at 50% 46%,rgba(0,240,255,.12),rgba(3,6,14,.92) 74%);
+  border:1px solid var(--edge);border-radius:18px}
+.stage:hover{border-color:var(--cyan);box-shadow:0 0 24px rgba(0,240,255,.25)}
 #gl{flex:1;min-height:0;width:100%;display:block}
-.cap{padding:2px 14px 12px;text-align:center}
-#av-status{font:800 11.5px 'Cascadia Mono','Consolas',monospace;letter-spacing:1.2px;color:var(--accent)}
-#av-sub{font-size:11px;color:var(--ink);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Stark HUD Corner Graphics */
+.hud-corner{position:absolute;width:16px;height:16px;border:2px solid var(--accent);opacity:.5;pointer-events:none}
+.hud-corner.tl{top:10px;left:10px;border-right:none;border-bottom:none}
+.hud-corner.tr{top:10px;right:10px;border-left:none;border-bottom:none}
+.hud-corner.bl{bottom:10px;left:10px;border-right:none;border-top:none}
+.hud-corner.br{bottom:10px;right:10px;border-left:none;border-top:none}
+.hud-tag{position:absolute;top:12px;font:800 8.5px 'Cascadia Mono',monospace;letter-spacing:1px;color:var(--accent);opacity:.7}
+.hud-tag.left{left:32px}
+.hud-tag.right{right:32px}
+
+.cap{padding:0 14px 12px;text-align:center;position:relative;z-index:2}
+#av-status{font:900 12px 'Cascadia Mono','Consolas',monospace;letter-spacing:1.6px;color:var(--accent);text-shadow:0 0 10px var(--accent-glow)}
+#av-sub{font-size:11px;color:var(--ink);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #nogl{display:none;position:absolute;inset:0;place-items:center;font-size:11px;color:var(--ink2)}
 
-.route{padding:6px 12px;font:600 10px 'Cascadia Mono','Consolas',monospace;color:var(--ink2);display:flex;gap:8px;align-items:center;white-space:nowrap;overflow:hidden}
-.route .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);flex:none}
+/* Bottom Controls & Routing Banner */
+.route{padding:7px 14px;font:700 10px 'Cascadia Mono','Consolas',monospace;color:var(--ink2);display:flex;gap:10px;align-items:center;white-space:nowrap;overflow:hidden}
+.route .dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent);flex:none}
 #route-txt{color:var(--ink);overflow:hidden;text-overflow:ellipsis}
-.log{height:70px;padding:7px 11px;overflow-y:auto;font:500 10px/1.5 'Cascadia Mono','Consolas',monospace;color:#cfe8ff;background:rgba(4,7,13,.82);border-radius:12px;border:1px solid var(--edge)}
-.cmd{display:flex;gap:7px}
-.inp{flex:1;background:rgba(4,7,13,.85);border:1px solid var(--edge-top);border-radius:12px;padding:8px 12px;color:var(--ink);font-size:11.5px;outline:none;user-select:text}
-.inp:focus{border-color:var(--cyan)}
-.send{background:linear-gradient(135deg,#0ea5e9,#38bdf8);border:none;color:#03121f;border-radius:12px;padding:0 20px;font-weight:800;font-size:11px;cursor:pointer}
-.key{width:140px;background:rgba(4,7,13,.85);border:1px solid rgba(251,191,36,.45);border-radius:12px;padding:8px 10px;color:var(--amber);font:10px 'Cascadia Mono','Consolas',monospace;outline:none;user-select:text}
+.log{height:68px;padding:7px 12px;overflow-y:auto;font:500 10px/1.5 'Cascadia Mono','Consolas',monospace;color:#cce8ff;background:rgba(2,5,11,.86);border-radius:12px;border:1px solid var(--edge)}
+.cmd{display:flex;gap:8px}
+.inp{flex:1;background:rgba(2,5,11,.88);border:1px solid var(--edge-top);border-radius:12px;padding:9px 14px;color:var(--ink);font-size:12px;outline:none;user-select:text}
+.inp:focus{border-color:var(--cyan);box-shadow:0 0 12px var(--cyan-glow)}
+.send{background:linear-gradient(135deg,#00d0ff,#00f0ff);border:none;color:#020914;border-radius:12px;padding:0 22px;font-weight:900;font-size:11px;letter-spacing:.6px;cursor:pointer;transition:all .15s}
+.send:hover{box-shadow:0 0 16px var(--cyan-glow);transform:scale(1.02)}
+.key{width:145px;background:rgba(2,5,11,.88);border:1px solid rgba(255,183,0,.45);border-radius:12px;padding:9px 12px;color:var(--amber);font:10px 'Cascadia Mono','Consolas',monospace;outline:none;user-select:text}
 ::-webkit-scrollbar{width:6px}::-webkit-scrollbar-thumb{background:rgba(255,255,255,.2);border-radius:3px}
 </style>
 </head>
 <body>
 
+<!-- STAGE 1: DYNAMIC ISLAND -->
 <div id="island" class="standby" onclick="activateLive()">
-  <div class="orb" id="orb"></div>
+  <div class="mini-reactor">
+    <div class="ring"></div>
+    <div class="core" id="orb"></div>
+  </div>
   <div id="pill-text">STANDBY  //  SAY 'HEY AERO' OR ALT+A</div>
-  <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i></div>
+  <div class="bars" id="bars"><i></i><i></i><i></i><i></i><i></i><i></i></div>
   <div class="ibtns">
     <button class="gb warn" title="Standby (Alt+S)" onclick="enterStandby();event.stopPropagation()">&#9208;</button>
     <button class="gb" title="Open War Room" onclick="setExpanded(true);event.stopPropagation()">&#10530; DECK</button>
@@ -113,11 +165,16 @@ button{font-family:'Cascadia Mono','Consolas',monospace}
   </div>
 </div>
 
+<!-- STAGE 2: WAR ROOM (J.A.R.V.I.S. HUD) -->
 <div id="war">
   <div class="orbs"><b></b><b></b><b></b></div>
 
   <div class="glass top">
-    <span class="brand"><span>&#9679;</span> AERO // WAR ROOM</span>
+    <div class="brand">
+      <div class="arc-dot"></div>
+      <span class="title">AERO OS</span>
+      <span class="sub">// J.A.R.V.I.S. MARK VII</span>
+    </div>
     <div class="tele">
       <span class="chip" id="provider">GROQ // AUTO</span>
       <span class="chip">LAT <b id="lat">--</b></span>
@@ -133,6 +190,10 @@ button{font-family:'Cascadia Mono','Consolas',monospace}
   <div class="mid">
     <div class="col" id="colL"></div>
     <div class="glass stage" onclick="activateLive()">
+      <div class="hud-corner tl"></div><div class="hud-corner tr"></div>
+      <div class="hud-corner bl"></div><div class="hud-corner br"></div>
+      <div class="hud-tag left">REACTOR CORE // STABLE</div>
+      <div class="hud-tag right">STARK HUD // 60 FPS</div>
       <canvas id="gl"></canvas>
       <div id="nogl">WebGL unavailable - avatar disabled</div>
       <div class="cap"><div id="av-status">STANDBY</div><div id="av-sub"></div></div>
@@ -152,8 +213,8 @@ button{font-family:'Cascadia Mono','Consolas',monospace}
 <script>
 /* ---------- agents ---------- */
 const AGENTS=[
-  ['AERO','A','#38bdf8','CEO // voice router'],['ATLAS','T','#c084fc','CTO // LLM core'],['NOVA','N','#34d399','VP Eng // VS Code'],
-  ['SENTINEL','S','#fb7185','SecOps // PowerShell'],['PULSE','P','#fbbf24','Vision // DOM + UIA'],['VIBE','V','#f472b6','Media // Spotify + OS']];
+  ['AERO','A','#00f0ff','CEO // voice router'],['ATLAS','T','#b55fe6','CTO // LLM core'],['NOVA','N','#00ffaa','VP Eng // VS Code'],
+  ['SENTINEL','S','#ff3366','SecOps // PowerShell'],['PULSE','P','#ffb700','Vision // DOM + UIA'],['VIBE','V','#f472b6','Media // Spotify + OS']];
 const $=id=>document.getElementById(id);
 AGENTS.forEach(([n,m,c,r],i)=>{
   $(i<3?'colL':'colR').insertAdjacentHTML('beforeend',
@@ -166,10 +227,18 @@ AGENTS.forEach(([n,m,c,r],i)=>{
 });
 
 /* ---------- state ---------- */
-const COL={STANDBY:[0.22,0.74,0.97],LISTENING:[0.20,0.83,0.60],THINKING:[0.98,0.75,0.14],SPEAKING:[0.75,0.52,0.99]};
+const COL={
+  STANDBY:[0.0,0.94,1.0],      /* Stark Cyan */
+  LISTENING:[0.0,1.0,0.67],    /* Quantum Emerald */
+  THINKING:[1.0,0.72,0.0],     /* Neural Amber */
+  SPEAKING:[0.71,0.37,0.92]    /* Jarvis Violet */
+};
 let mode='STANDBY', micLevel=0, shownLevel=0, cur=[...COL.STANDBY], lastMs={};
 
-window.setLevel=v=>{micLevel=v;};
+window.setLevel=v=>{
+  micLevel=v;
+  const m=$('meter');if(m)m.style.width=Math.min(100,Math.round(v*100))+'%';
+};
 
 function setExpanded(x){
   show(x);
@@ -192,6 +261,7 @@ window.syncStateFromPython=function(s){
   mode=s.mode||'STANDBY';
   const c=rgb(COL[mode]||COL.STANDBY);
   document.documentElement.style.setProperty('--accent',c);
+  document.documentElement.style.setProperty('--accent-glow',`rgba(${c.match(/\\d+/g).join(',')},0.4)`);
   $('island').classList.toggle('standby',mode==='STANDBY');
   $('pill-text').textContent=s.pill_text||'AERO';
   $('av-status').textContent=s.status_title||mode;
@@ -217,15 +287,51 @@ window.syncStateFromPython=function(s){
 const bars=[...document.querySelectorAll('#bars i')];
 setInterval(()=>{
   const on=mode!=='STANDBY';
-  bars.forEach((b,i)=>{b.style.height=(on?4+Math.round((0.25+Math.random()*0.75)*(6+shownLevel*22)):4)+'px';});
+  bars.forEach((b,i)=>{b.style.height=(on?4+Math.round((0.25+Math.random()*0.75)*(6+shownLevel*24)):4)+'px';});
   $('orb').style.background=rgb(COL[mode]||COL.STANDBY);
-},80);
+},75);
 
-/* ================= WebGL reactive avatar ================= */
+/* ================= J.A.R.V.I.S. ARC REACTOR 3D WEBGL CORE ================= */
 const canvas=$('gl');
 const gl=canvas.getContext('webgl',{antialias:true,alpha:true,premultipliedAlpha:false,powerPreference:'high-performance'});
 if(!gl){$('nogl').style.display='grid';}
 else{
+  /* Quad Shader: Holographic HUD Reticles & Arc Reactor Glow */
+  const QVS=`attribute vec2 a; varying vec2 v; void main(){v=a;gl_Position=vec4(a,0.,1.);}`;
+  const QFS=`
+  precision mediump float; varying vec2 v; uniform vec3 uCol; uniform float uLevel,uAspect,uTime;
+  #define PI 3.14159265359
+  void main(){
+    vec2 p=v; p.x*=uAspect; float r=length(p); float theta=atan(p.y,p.x);
+
+    /* 1. Arc Reactor Central Core Glow */
+    float core = exp(-r*r*16.0) * (0.85 + uLevel * 1.6);
+    float halo = exp(-r*r*2.5) * 0.28;
+
+    /* 2. Inner Ring with 10 Coil Segments */
+    float r1 = abs(r - 0.28);
+    float ring1 = smoothstep(0.018, 0.0, r1) * 0.45;
+    float coil = step(0.4, cos(theta * 10.0 + uTime * 0.8)) * smoothstep(0.024, 0.0, r1) * 0.6;
+
+    /* 3. Middle Calibration Ring with 36 Radial Ticks */
+    float r2 = abs(r - 0.52);
+    float ring2 = smoothstep(0.014, 0.0, r2) * 0.35;
+    float ticks = step(0.86, abs(sin(theta * 36.0 - uTime * 0.5))) * smoothstep(0.035, 0.0, r2) * 0.7;
+
+    /* 4. Outer Targeting Reticle & Crosshair Brackets */
+    float r3 = abs(r - 0.74);
+    float ring3 = smoothstep(0.012, 0.0, r3) * 0.25;
+    float crosshair = (step(0.992, abs(sin(theta))) + step(0.992, abs(cos(theta)))) * smoothstep(0.85, 0.2, r) * 0.45;
+
+    /* 5. Rotating Radar Energy Sweep */
+    float sweep = smoothstep(0.0, 0.35, fract(theta / (2.0 * PI) - uTime * 0.3)) * smoothstep(0.8, 0.0, r) * 0.18;
+
+    float totalGlow = core + halo + ring1 + coil + ring2 + ticks + ring3 + crosshair + sweep;
+    vec3 col = uCol * totalGlow + vec3(1.0, 1.0, 1.0) * (core * 0.65 + coil * 0.4);
+    gl_FragColor = vec4(col, clamp(totalGlow, 0.0, 0.95));
+  }`;
+
+  /* 3D Particle Program: Quantum Fibonacci Sphere + Concentric Orbitals */
   const VS=`
   attribute vec4 aPos; uniform float uTime,uLevel,uAspect,uDpr; uniform vec2 uRot;
   varying float vD; varying float vK;
@@ -235,49 +341,40 @@ else{
                mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);}
   void main(){
     vec3 p=aPos.xyz; float k=aPos.w;
-    float n=n3(p*2.4+vec3(0.,uTime*.55,uTime*.35));
+    float n=n3(p*2.6+vec3(0.,uTime*.65,uTime*.45));
     float r=1.;
-    if(k<.5){ r=1.+.07*sin(uTime*1.6+p.y*5.)+(n-.5)*(.18+uLevel*1.1)+uLevel*.16; }
-    else    { r=1.32+.2*k+(n-.5)*uLevel*.35; }
+    if(k<.5){ r=1.+.08*sin(uTime*2.2+p.y*6.)+(n-.5)*(.22+uLevel*1.2)+uLevel*.2; }
+    else    { r=1.35+.22*k+(n-.5)*uLevel*.4; }
     vec3 q=p*r;
     float cy=cos(uRot.x),sy=sin(uRot.x); q=vec3(cy*q.x+sy*q.z,q.y,-sy*q.x+cy*q.z);
     float cx=cos(uRot.y),sx=sin(uRot.y); q=vec3(q.x,cx*q.y-sx*q.z,sx*q.y+cx*q.z);
     float persp=3.4/(3.4-q.z);
     vec2 xy=q.xy*persp*.36; xy.x/=uAspect;
     gl_Position=vec4(xy,-q.z*.1,1.);
-    gl_PointSize=(k<.5?2.6:1.9)*persp*uDpr*(1.+uLevel*.9);
+    gl_PointSize=(k<.5?3.0:2.2)*persp*uDpr*(1.+uLevel*1.1);
     vD=q.z; vK=k;
   }`;
+
   const FS=`
   precision mediump float; uniform vec3 uCol; uniform float uLevel; varying float vD; varying float vK;
   void main(){
     float d=length(gl_PointCoord-.5); if(d>.5)discard;
     float a=smoothstep(.5,.05,d);
     float depth=clamp((vD+1.7)/3.4,0.,1.);
-    vec3 c=mix(uCol*.45,uCol*1.25+vec3(.12),depth);
-    gl_FragColor=vec4(c,a*(.35+.65*depth)*(vK<.5?1.:.7));
+    vec3 c=mix(uCol*.5,uCol*1.4+vec3(.18),depth);
+    gl_FragColor=vec4(c,a*(.4+.6*depth)*(vK<.5?1.:.75));
   }`;
-  const QVS=`attribute vec2 a; varying vec2 v; void main(){v=a;gl_Position=vec4(a,0.,1.);}`;
-  const QFS=`
-  precision mediump float; varying vec2 v; uniform vec3 uCol; uniform float uLevel,uAspect,uTime;
-  void main(){
-    vec2 p=v; p.x*=uAspect; float r=length(p);
-    float core=exp(-r*r*7.)*(.55+uLevel*.9);
-    float halo=exp(-r*r*2.2)*.22;
-    float rim=smoothstep(.62,.55,r)*smoothstep(.40,.58,r)*.18;      /* soft fresnel shell */
-    vec3 c=uCol*(core+halo+rim)+vec3(1.,.95,.9)*core*.35;
-    gl_FragColor=vec4(c,clamp(core+halo+rim,0.,.9));
-  }`;
+
   const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
     if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;};
   const prog=(v,f)=>{const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,v));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);return p;};
   const P=prog(VS,FS), Q=prog(QVS,QFS);
 
-  /* geometry: 5200-point fibonacci shell + 3 tilted orbital rings (w = kind) */
+  /* Geometry: 5200-point Fibonacci sphere + 3 orbital rings */
   const N=5200, R=[], g=Math.PI*(3-Math.sqrt(5));
   for(let i=0;i<N;i++){const y=1-2*(i+.5)/N,r=Math.sqrt(1-y*y),t=g*i;R.push(Math.cos(t)*r,y,Math.sin(t)*r,0);}
   [[1,.5,0],[2,-.9,.6],[3,1.3,-.4]].forEach(([k,tx,tz])=>{
-    for(let i=0;i<520;i++){const a=i/520*Math.PI*2;let x=Math.cos(a),y=0,z=Math.sin(a);
+    for(let i=0;i<560;i++){const a=i/560*Math.PI*2;let x=Math.cos(a),y=0,z=Math.sin(a);
       let y1=y*Math.cos(tx)-z*Math.sin(tx),z1=y*Math.sin(tx)+z*Math.cos(tx);
       let x2=x*Math.cos(tz)-y1*Math.sin(tz),y2=x*Math.sin(tz)+y1*Math.cos(tz);R.push(x2,y2,z1,k);}
   });
@@ -297,18 +394,17 @@ else{
   }
   function frame(now){
     requestAnimationFrame(frame);
-    if($('war').style.display!=='flex')return;                 /* no GPU work while the island is showing */
+    if($('war').style.display!=='flex')return;
     const dpr=resize(), t=(now-t0)/1000;
-    /* target energy per state: real mic level when listening, synthetic voice envelope when speaking */
     let tgt;
-    if(mode==='LISTENING')tgt=Math.min(1,micLevel*1.3);
-    else if(mode==='SPEAKING')tgt=.35+.3*Math.abs(Math.sin(t*9.)*Math.sin(t*3.7+1.)) + .15*Math.random();
-    else if(mode==='THINKING')tgt=.3+.22*Math.sin(t*6.);
-    else tgt=.05+.03*Math.sin(t*1.4);
-    shownLevel+=(tgt-shownLevel)*(tgt>shownLevel?.35:.12);
-    const tc=COL[mode]||COL.STANDBY;for(let i=0;i<3;i++)cur[i]+=(tc[i]-cur[i])*.08;
-    const spin=mode==='THINKING'?.9:mode==='SPEAKING'?.55:mode==='LISTENING'?.4:.18;
-    yaw+=spin*.016;pitch=.25+.12*Math.sin(t*.5);
+    if(mode==='LISTENING')tgt=Math.min(1,micLevel*1.4);
+    else if(mode==='SPEAKING')tgt=.4+.35*Math.abs(Math.sin(t*9.5)*Math.sin(t*3.8+1.)) + .15*Math.random();
+    else if(mode==='THINKING')tgt=.35+.25*Math.sin(t*7.);
+    else tgt=.06+.04*Math.sin(t*1.5);
+    shownLevel+=(tgt-shownLevel)*(tgt>shownLevel?.38:.12);
+    const tc=COL[mode]||COL.STANDBY;for(let i=0;i<3;i++)cur[i]+=(tc[i]-cur[i])*.09;
+    const spin=mode==='THINKING'?.95:mode==='SPEAKING'?.6:mode==='LISTENING'?.45:.2;
+    yaw+=spin*.016;pitch=.25+.14*Math.sin(t*.55);
     const asp=W/H;
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.useProgram(Q);gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.enableVertexAttribArray(aQ);gl.vertexAttribPointer(aQ,2,gl.FLOAT,false,0,0);
