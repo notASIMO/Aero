@@ -36,8 +36,14 @@ from core.server_app import (
     app, app_state, log_bus, set_agent_state, broadcast_event, orchestrate_directive_stream
 )
 from core.async_llm import async_llm
-from core.async_agents import aero_agent, atlas_agent, vibe_agent
-from core.langchain_agents import nova_agent, sentinel_agent, pulse_agent
+from core.unified_agents import (
+    aero_agent,
+    atlas_agent,
+    nova_agent,
+    sentinel_agent,
+    pulse_agent,
+    vibe_agent,
+)
 from core.mcp_bridge import default_mcp_server, default_mcp_client
 
 pyautogui.FAILSAFE = False

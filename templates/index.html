@@ -147,6 +147,7 @@
         }
         .badge.async { background: rgba(0, 240, 255, 0.15); color: var(--cyan); border: 1px solid rgba(0, 240, 255, 0.3); }
         .badge.langchain { background: rgba(0, 255, 157, 0.15); color: var(--emerald); border: 1px solid rgba(0, 255, 157, 0.3); }
+        .badge.unified { background: rgba(0, 240, 255, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.35); }
         .card-status {
             font-size: 8.5px;
             color: var(--emerald);
@@ -243,7 +244,7 @@
             </div>
             <div class="header-right">
                 <span class="pill" id="conn-pill">WS: CONNECTING</span>
-                <span class="pill hybrid">HYBRID: 50% ASYNC | 50% LANGCHAIN</span>
+                <span class="pill hybrid">UNIFIED: 6/6 ASYNC STREAMING + LANGCHAIN MCP</span>
                 <button class="off-btn" onclick="fetch('/shutdown',{method:'POST'});window.close()">✕ OFF</button>
             </div>
         </div>
@@ -274,12 +275,12 @@
 
     <script>
         const agentsConfig = [
-            { name: "AERO", role: "CEO // Voice Router", framework: "Async Backend", type: "async", color: "#00f0ff" },
-            { name: "ATLAS", role: "CTO // Architecture", framework: "Async Backend", type: "async", color: "#c800ff" },
-            { name: "NOVA", role: "VP Eng // VS Code & Files", framework: "LangChain + MCP", type: "langchain", color: "#00ff9d" },
-            { name: "SENTINEL", role: "SecOps // PowerShell", framework: "LangChain + MCP", type: "langchain", color: "#ffb800" },
-            { name: "PULSE", role: "Vision // Web & Screen", framework: "LangChain + Memory", type: "langchain", color: "#ff5500" },
-            { name: "VIBE", role: "OS Ops // Spotify & Media", framework: "Async Backend", type: "async", color: "#1db954" }
+            { name: "AERO", role: "CEO // Voice Router", framework: "ASYNC + LANGCHAIN MCP", type: "unified", color: "#00f0ff" },
+            { name: "ATLAS", role: "CTO // Architecture", framework: "ASYNC + LANGCHAIN MCP", type: "unified", color: "#c800ff" },
+            { name: "NOVA", role: "VP Eng // VS Code & Files", framework: "ASYNC + LANGCHAIN MCP", type: "unified", color: "#00ff9d" },
+            { name: "SENTINEL", role: "SecOps // PowerShell & Git", framework: "ASYNC + LANGCHAIN MCP", type: "unified", color: "#ffb800" },
+            { name: "PULSE", role: "Vision // Web & Screen", framework: "ASYNC + LANGCHAIN MCP", type: "unified", color: "#ff5500" },
+            { name: "VIBE", role: "OS Ops // Spotify & Media", framework: "ASYNC + LANGCHAIN MCP", type: "unified", color: "#1db954" }
         ];
 
         const grid = document.getElementById("grid");

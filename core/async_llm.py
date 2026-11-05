@@ -160,3 +160,4 @@ class AsyncStreamingLLM:
 
 # Singleton global instance for backend use
 async_llm = AsyncStreamingLLM()
+

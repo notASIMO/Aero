@@ -47,14 +47,11 @@ def test_fastapi_state_returns_hybrid_network():
     for ag in expected_agents:
         assert ag in agents
 
-    # Verify half on Async Backend, half on LangChain
-    async_backend = [name for name, st in agents.items() if "Async" in st.get("framework", "")]
-    langchain_mcp = [name for name, st in agents.items() if "LangChain" in st.get("framework", "")]
-
-    assert len(async_backend) == 3, f"Expected 3 async agents, got {async_backend}"
-    assert len(langchain_mcp) == 3, f"Expected 3 LangChain agents, got {langchain_mcp}"
-    assert set(async_backend) == {"AERO", "ATLAS", "VIBE"}
-    assert set(langchain_mcp) == {"NOVA", "SENTINEL", "PULSE"}
+    # Verify all 6 agents have BOTH Async Streaming and LangChain MCP capabilities
+    for name, st in agents.items():
+        fw = st.get("framework", "")
+        assert "Async" in fw, f"Agent {name} missing async streaming: {fw}"
+        assert "LangChain" in fw, f"Agent {name} missing LangChain MCP: {fw}"
 
 def test_fastapi_deploy_endpoint():
     resp = client.post("/deploy", json={"command": "Test automated directive"})
@@ -176,6 +173,7 @@ def test_pulse_langchain_agent_research():
 
 def test_aero_async_agent():
     async def _test():
+        aero_agent.memory.clear()
         tokens = []
         async for tok in aero_agent.stream_orchestration("System status check"):
             tokens.append(tok)
@@ -185,9 +183,13 @@ def test_aero_async_agent():
 
     tokens = asyncio.run(_test())
     assert len(tokens) > 0
+    assert len(aero_agent.memory.messages) >= 1
+    assert hasattr(aero_agent, "mcp_tools")
+    assert len(aero_agent.mcp_tools) > 0
 
 def test_atlas_async_agent():
     async def _test():
+        atlas_agent.memory.clear()
         tokens = []
         async for tok in atlas_agent.stream_reasoning("Evaluate async queue performance"):
             tokens.append(tok)
@@ -197,9 +199,13 @@ def test_atlas_async_agent():
 
     tokens = asyncio.run(_test())
     assert len(tokens) > 0
+    assert len(atlas_agent.memory.messages) >= 1
+    assert hasattr(atlas_agent, "mcp_tools")
+    assert len(atlas_agent.mcp_tools) > 0
 
 def test_vibe_async_agent():
     async def _test():
+        vibe_agent.memory.clear()
         tokens = []
         async for tok in vibe_agent.execute_action("volume_up", "5"):
             tokens.append(tok)
@@ -208,3 +214,6 @@ def test_vibe_async_agent():
     tokens = asyncio.run(_test())
     full = "".join(tokens)
     assert "VIBE" in full
+    assert len(vibe_agent.memory.messages) >= 1
+    assert hasattr(vibe_agent, "mcp_tools")
+    assert len(vibe_agent.mcp_tools) > 0

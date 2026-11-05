@@ -22,8 +22,14 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from config import BASE_DIR, SERVER_PORT
-from core.async_agents import aero_agent, atlas_agent, vibe_agent
-from core.langchain_agents import nova_agent, sentinel_agent, pulse_agent
+from core.unified_agents import (
+    aero_agent,
+    atlas_agent,
+    nova_agent,
+    sentinel_agent,
+    pulse_agent,
+    vibe_agent,
+)
 
 # Initialize FastAPI App
 app = FastAPI(title="Aero OS // High-Performance Multi-Agent System", version="2.0.0")
@@ -33,44 +39,44 @@ app_state: Dict[str, Any] = {
     "agents": {
         "AERO": {
             "status": "ONLINE",
-            "task": "Executive Router (Async Streaming)",
+            "task": "Executive Router (Async + LangChain MCP)",
             "color": "#00f0ff",
-            "framework": "Async Backend",
+            "framework": "Async Streaming + LangChain MCP",
             "tokens_generated": 0
         },
         "ATLAS": {
             "status": "IDLE",
-            "task": "CTO Architecture (Async Streaming)",
+            "task": "CTO Architecture (Async + LangChain MCP)",
             "color": "#c800ff",
-            "framework": "Async Backend",
+            "framework": "Async Streaming + LangChain MCP",
             "tokens_generated": 0
         },
         "NOVA": {
             "status": "IDLE",
-            "task": "VP Eng (LangChain + Memory + MCP)",
+            "task": "VP Eng & Code (Async + LangChain MCP)",
             "color": "#00ff9d",
-            "framework": "LangChain + MCP",
+            "framework": "Async Streaming + LangChain MCP",
             "tokens_generated": 0
         },
         "SENTINEL": {
             "status": "IDLE",
-            "task": "SecOps & QA (LangChain + Memory + MCP)",
+            "task": "SecOps & QA (Async + LangChain MCP)",
             "color": "#ffb800",
-            "framework": "LangChain + MCP",
+            "framework": "Async Streaming + LangChain MCP",
             "tokens_generated": 0
         },
         "PULSE": {
             "status": "IDLE",
-            "task": "Vision & Web (LangChain + Memory)",
+            "task": "Vision & Web (Async + LangChain MCP)",
             "color": "#ff5500",
-            "framework": "LangChain + Memory",
+            "framework": "Async Streaming + LangChain MCP",
             "tokens_generated": 0
         },
         "VIBE": {
             "status": "IDLE",
-            "task": "OS & Media Ops (Async Execution)",
+            "task": "Media & OS Ops (Async + LangChain MCP)",
             "color": "#1db954",
-            "framework": "Async Backend",
+            "framework": "Async Streaming + LangChain MCP",
             "tokens_generated": 0
         }
     },
@@ -78,10 +84,10 @@ app_state: Dict[str, Any] = {
     "active_stream_agent": None,
     "active_mode": "normal",
     "telemetry": {
-        "backend": "FastAPI Async + LangChain Hybrid",
-        "streaming": "Active (SSE + WebSockets)",
-        "mcp_server": "Online (tools/list, tools/call)",
-        "memory_type": "LangChain InMemoryChatMessageHistory"
+        "backend": "FastAPI Async Engine + LangChain MCP Unified Architecture",
+        "streaming": "Active Real-Time (SSE + WebSockets)",
+        "mcp_server": "Online (12 Registered Native MCP Tools)",
+        "memory_type": "LangChain InMemoryChatMessageHistory (All 6 Agents)"
     }
 }
 
@@ -154,25 +160,21 @@ async def orchestrate_directive_stream(prompt: str) -> AsyncGenerator[Dict[str, 
     log_bus("DEVANG", prompt)
     set_agent_state("AERO", "PLANNING", prompt[:40])
 
+    framework = "Async Streaming + LangChain MCP"
+
     # 1. Routing Decision
     if any(k in p for k in ("write file", "code", "create file", "vs code", "vscode", "script", "refactor")):
         target_agent = "NOVA"
-        framework = "LangChain + MCP"
     elif any(k in p for k in ("powershell", "terminal", "command", "git", "audit", "security", "safe")):
         target_agent = "SENTINEL"
-        framework = "LangChain + MCP"
     elif any(k in p for k in ("search", "find", "google", "web", "youtube search", "screen", "inspect")):
         target_agent = "PULSE"
-        framework = "LangChain + Memory"
     elif any(k in p for k in ("spotify", "play", "pause", "volume", "desktop", "tab", "window")):
         target_agent = "VIBE"
-        framework = "Async Backend"
     elif any(k in p for k in ("architecture", "design", "cto", "system", "evaluate")):
         target_agent = "ATLAS"
-        framework = "Async Backend"
     else:
         target_agent = "AERO"
-        framework = "Async Backend"
 
     set_agent_state(target_agent, "STREAMING", f"Processing: {prompt[:35]}")
     app_state["active_stream_agent"] = target_agent
@@ -363,3 +365,4 @@ async def wake_endpoint():
 async def shutdown_endpoint():
     log_bus("AERO", "Shutdown sequence requested.")
     return JSONResponse({"status": "shutting_down"})
+

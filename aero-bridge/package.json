@@ -49,8 +49,8 @@
       "properties": {
         "aeroBridge.port": {
           "type": "number",
-          "default": 8765,
-          "description": "The port where Aero WebSocket server listens (default: 8765)."
+          "default": 8766,
+          "description": "The port where Aero WebSocket server listens (default: 8766)."
         },
         "aeroBridge.autoStart": {
           "type": "boolean",

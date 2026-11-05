@@ -18,7 +18,7 @@ interface AeroResponse {
 }
 
 let wss: WebSocketServer | null = null;
-let currentPort = 8765;
+let currentPort = 8766;
 let connectedClientsCount = 0;
 let statusBarItem: vscode.StatusBarItem;
 let outputChannel: vscode.OutputChannel;
@@ -38,7 +38,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('aero-bridge.startServer', async () => {
       const config = vscode.workspace.getConfiguration('aeroBridge');
-      const port = config.get<number>('port', 8765);
+      const port = config.get<number>('port', 8766);
       await startServer(port);
     }),
 
@@ -50,7 +50,7 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('aero-bridge.restartServer', async () => {
       stopServer();
       const config = vscode.workspace.getConfiguration('aeroBridge');
-      const port = config.get<number>('port', 8765);
+      const port = config.get<number>('port', 8766);
       await startServer(port);
       vscode.window.showInformationMessage(`Aero Bridge: WebSocket server restarted on port ${port}.`);
     }),
@@ -63,7 +63,7 @@ export function activate(context: vscode.ExtensionContext) {
   // Auto-start server if enabled
   const config = vscode.workspace.getConfiguration('aeroBridge');
   const autoStart = config.get<boolean>('autoStart', true);
-  currentPort = config.get<number>('port', 8765);
+  currentPort = config.get<number>('port', 8766);
 
   if (autoStart) {
     startServer(currentPort);
@@ -73,7 +73,7 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration(async (e) => {
       if (e.affectsConfiguration('aeroBridge.port')) {
-        const newPort = vscode.workspace.getConfiguration('aeroBridge').get<number>('port', 8765);
+        const newPort = vscode.workspace.getConfiguration('aeroBridge').get<number>('port', 8766);
         if (newPort !== currentPort && wss) {
           log(`Port configuration changed to ${newPort}. Restarting server...`);
           stopServer();
@@ -155,8 +155,8 @@ function startServer(port: number): Promise<void> {
               startServer(port);
             } else if (selection === 'Change Port') {
               const input = await vscode.window.showInputBox({
-                prompt: 'Enter new port for Aero Bridge WebSocket server',
-                value: String(port)
+                prompt: 'Enter new port for Aero Bridge WebSocket server (recommended: 8766)',
+                value: port === 8765 ? '8766' : String(port)
               });
               if (input && !isNaN(Number(input))) {
                 const newPort = Number(input);
