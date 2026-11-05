@@ -1,4 +1,4 @@
-﻿import os, threading, time, pygetwindow as gw, uvicorn
+import os, threading, time, pygetwindow as gw, uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from config import BASE_DIR, SERVER_PORT

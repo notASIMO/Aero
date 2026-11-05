@@ -16,3 +16,4 @@ echo Running watchdog now in background...
 start "" "%SystemRoot%\System32\wscript.exe" "%~dp0start_daemon.vbs"
 echo Done!
 pause
+

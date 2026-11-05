@@ -1,4 +1,4 @@
-﻿import time
+import time
 import ctypes
 import subprocess
 import webbrowser

@@ -1,4 +1,4 @@
-﻿import subprocess
+import subprocess
 from config import CREATE_NO_WINDOW
 
 DANGEROUS_KEYWORDS = ["rm -rf", "del /s", "remove-item -recurse", "format ", "git push --force", "shutdown"]

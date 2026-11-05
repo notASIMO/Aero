@@ -5,10 +5,14 @@ Architecture:
 - High-performance FastAPI backend with uvicorn server.
 - Asynchronous LLM client with real-time token streaming.
 - SSE (/stream) and WebSocket (/ws) async generator pushing tokens immediately to front-end.
-- Hybrid Agent Network (50% Async Backend / 50% LangChain):
-    * Async Backend: AERO (CEO), ATLAS (CTO), VIBE (Media & OS)
-    * LangChain Framework: NOVA (VP Eng), SENTINEL (SecOps), PULSE (Vision/Research)
-      leveraging built-in InMemoryChatMessageHistory and MCP Server capabilities.
+- Unified 6-Agent Network (Async Streaming + LangChain MCP Memory):
+    * AERO (CEO & Voice Router)
+    * ATLAS (CTO & Deep Architecture)
+    * NOVA (VP Eng, Files & VS Code)
+    * SENTINEL (SecOps, QA & Git)
+    * PULSE (Vision & Web Intelligence)
+    * VIBE (Media & Windows OS Automation)
+- Instant global hotkeys (Alt+A Live, Alt+S Standby, Alt+Q Hard Kill).
 - Real-time voice recognition and speech synthesis with barge-in interruption.
 """
 
@@ -21,6 +25,7 @@ import threading
 import subprocess
 import webbrowser
 from datetime import datetime
+from typing import Optional, List, Dict, Any
 
 import uvicorn
 import pyaudio
@@ -47,11 +52,15 @@ from core.unified_agents import (
 from core.mcp_bridge import default_mcp_server, default_mcp_client
 
 pyautogui.FAILSAFE = False
-WAKE_WORDS = ["aero", "arrow", "asimo", "hey aero", "ok aero", "jarvis"]
-WAKE_HOTKEY = "shift+alt+space"
-HOTKEY_FALLBACK = "alt+space"
 
-# Initialize Speech & Audio
+# Global Wake Words & Hotkeys
+WAKE_WORDS = ["aero", "arrow", "asimo", "hey aero", "ok aero", "jarvis"]
+HOTKEY_LIVE = "alt+a"
+HOTKEY_STANDBY = "alt+s"
+HOTKEY_QUIT = "alt+q"
+HOTKEY_ALIASES = ["alt+space", "shift+alt+space"]
+
+# Initialize Audio & Speech
 recognizer = sr.Recognizer()
 try:
     if not pygame.mixer.get_init():
@@ -59,14 +68,24 @@ try:
 except Exception:
     pass
 
+
+def play_ui_chime(high: bool = True):
+    """Plays an instant audio chime for sensory feedback."""
+    try:
+        import winsound
+        winsound.Beep(988 if high else 523, 70)
+    except Exception:
+        pass
+
+
 async def speak_streamed(text: str):
-    """Speaks text using edge_tts with barge-in support."""
+    """Speaks text using edge_tts with instant barge-in support."""
     if not text:
         return
     clean = text.replace("*", "").replace("#", "").replace("`", "").strip()
     log_bus("AERO", clean)
     set_agent_state("AERO", "SPEAKING", clean[:35])
-    
+
     out_file = os.path.join(BASE_DIR, f"tts_{int(time.time()*1000)}.mp3")
     try:
         comm = edge_tts.Communicate(clean, "en-US-ChristopherNeural", rate="+24%")
@@ -75,10 +94,11 @@ async def speak_streamed(text: str):
             pygame.mixer.music.load(out_file)
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy():
-                if keyboard.is_pressed("space") or keyboard.is_pressed(WAKE_HOTKEY):
+                # Barge-in: space or Alt key press halts speech immediately
+                if keyboard.is_pressed("space") or keyboard.is_pressed("alt"):
                     pygame.mixer.music.stop()
                     break
-                await asyncio.sleep(0.03)
+                await asyncio.sleep(0.02)
             pygame.mixer.music.unload()
     except Exception as e:
         log_bus("AERO", f"TTS Notice: {e}")
@@ -90,19 +110,32 @@ async def speak_streamed(text: str):
         except Exception:
             pass
 
+
 def listen_mic_sync() -> Optional[str]:
-    """Captures voice input from the microphone."""
+    """Captures voice input from the microphone with robust timeout handling."""
     try:
         with sr.Microphone() as source:
-            recognizer.adjust_for_ambient_noise(source, duration=0.2)
-            audio = recognizer.listen(source, timeout=3, phrase_limit=12)
-            return recognizer.recognize_google(audio).lower()
-    except Exception:
+            recognizer.adjust_for_ambient_noise(source, duration=0.25)
+            # High chime to notify user mic is listening
+            play_ui_chime(high=True)
+            audio = recognizer.listen(source, timeout=6.0, phrase_time_limit=14.0)
+            text = recognizer.recognize_google(audio).lower()
+            log_bus("MIC", f"Captured voice directive: '{text}'")
+            return text
+    except sr.WaitTimeoutError:
+        log_bus("MIC", "Mic timeout: No speech detected within window.")
         return None
+    except sr.UnknownValueError:
+        log_bus("MIC", "Mic notice: Audio was not clear enough to transcribe.")
+        return None
+    except Exception as e:
+        log_bus("MIC", f"Microphone error: {e}")
+        return None
+
 
 async def handle_directive(prompt: str):
     """
-    Executes a directive across the hybrid multi-agent network,
+    Executes a directive across the unified multi-agent network,
     streaming tokens directly to WebSockets and SSE, then speaking response.
     """
     reply_tokens = []
@@ -120,6 +153,7 @@ async def handle_directive(prompt: str):
         full_text = "".join(reply_tokens).strip()
         await speak_streamed(full_text)
 
+
 def start_fastapi_server():
     """Runs uvicorn server in a dedicated background daemon thread."""
     config = uvicorn.Config(
@@ -132,9 +166,10 @@ def start_fastapi_server():
     server = uvicorn.Server(config)
     server.run()
 
+
 async def main_loop():
     log_bus("SYSTEM", f"Aero OS Asynchronous Engine Online. War Room port: {SERVER_PORT}.")
-    log_bus("SYSTEM", f"Hybrid Network: 3 Async Backend Agents | 3 LangChain MCP Agents.")
+    log_bus("SYSTEM", "Unified Multi-Agent Network: 6 Agents (Async Streaming + LangChain MCP).")
 
     # Start FastAPI server in background thread
     server_thread = threading.Thread(target=start_fastapi_server, daemon=True)
@@ -147,30 +182,91 @@ async def main_loop():
     except Exception:
         pass
 
-    # Global Hotkey Flags
-    wake_triggered = [False]
+    # Wake Event Flag
+    wake_event = asyncio.Event()
 
-    def on_hotkey():
-        wake_triggered[0] = True
+    def trigger_live():
+        play_ui_chime(high=True)
+        set_agent_state("AERO", "LISTENING", "Alt+A activated - Listening...")
+        log_bus("SYSTEM", "Alt+A Live Trigger: Listening for directive...")
+        wake_event.set()
 
+    def trigger_standby():
+        play_ui_chime(high=False)
+        set_agent_state("AERO", "ONLINE", "Standby mode")
+        log_bus("SYSTEM", "Alt+S: Standby mode active.")
+
+    def trigger_quit():
+        log_bus("SYSTEM", "Alt+Q: Hard kill received. Exiting Aero OS.")
+        try:
+            pygame.mixer.quit()
+        except Exception:
+            pass
+        os._exit(0)
+
+    # 1. Register with keyboard library
+    for hk in (HOTKEY_LIVE, *HOTKEY_ALIASES):
+        try:
+            keyboard.add_hotkey(hk, trigger_live)
+        except Exception:
+            pass
     try:
-        keyboard.add_hotkey(WAKE_HOTKEY, on_hotkey)
-        keyboard.add_hotkey(HOTKEY_FALLBACK, on_hotkey)
+        keyboard.add_hotkey(HOTKEY_STANDBY, trigger_standby)
+        keyboard.add_hotkey(HOTKEY_QUIT, trigger_quit)
     except Exception:
         pass
 
-    log_bus("AERO", f"Hotkeys registered ({WAKE_HOTKEY.upper()} / {HOTKEY_FALLBACK.upper()}).")
+    # 2. Resilient low-level Win32 GetAsyncKeyState background poller
+    # Guarantees Alt+A works globally across Windows regardless of focused app or permissions
+    if sys.platform == "win32":
+        import ctypes
+        def _poll_win32_hotkeys():
+            u = ctypes.windll.user32
+            down = lambda vk: bool(u.GetAsyncKeyState(vk) & 0x8000)
+            prev = {"a": False, "s": False, "space": False}
+            while True:
+                try:
+                    alt_down = down(0x12) or down(0xA4) or down(0xA5)
+                    if alt_down:
+                        if down(0x51):  # Alt+Q
+                            trigger_quit()
+                        cur_a = down(0x41)  # 'A'
+                        if cur_a and not prev["a"]:
+                            trigger_live()
+                        prev["a"] = cur_a
+
+                        cur_s = down(0x53)  # 'S'
+                        if cur_s and not prev["s"]:
+                            trigger_standby()
+                        prev["s"] = cur_s
+
+                        cur_sp = down(0x20)  # Space
+                        if cur_sp and not prev["space"]:
+                            trigger_live()
+                        prev["space"] = cur_sp
+                    else:
+                        prev["a"] = prev["s"] = prev["space"] = False
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+        threading.Thread(target=_poll_win32_hotkeys, daemon=True).start()
+
+    log_bus("AERO", "Global hotkeys active: [ALT+A] Live Listen | [ALT+S] Standby | [ALT+Q] Quit")
 
     while True:
-        await asyncio.sleep(0.05)
+        # Wait for hotkey activation
+        await wake_event.wait()
+        wake_event.clear()
 
-        # 1. Hotkey voice trigger
-        if wake_triggered[0]:
-            wake_triggered[0] = False
-            await speak_streamed("Aero online. Speak your directive, sir.")
-            heard = await asyncio.to_thread(listen_mic_sync)
-            if heard:
-                await handle_directive(heard)
+        # Capture voice directive
+        heard = await asyncio.to_thread(listen_mic_sync)
+        if heard:
+            set_agent_state("AERO", "PLANNING", heard[:40])
+            await handle_directive(heard)
+        else:
+            set_agent_state("AERO", "ONLINE", "Ready")
+
 
 if __name__ == "__main__":
     try:

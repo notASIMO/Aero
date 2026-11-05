@@ -1,4 +1,4 @@
-﻿import re
+import re
 import json
 import asyncio
 import pyautogui

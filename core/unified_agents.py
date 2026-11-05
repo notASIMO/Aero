@@ -355,3 +355,4 @@ nova_agent = NovaUnifiedAgent()
 sentinel_agent = SentinelUnifiedAgent()
 pulse_agent = PulseUnifiedAgent()
 vibe_agent = VibeUnifiedAgent()
+

@@ -1,4 +1,4 @@
-﻿from plugins.token_router import call_ai
+from plugins.token_router import call_ai
 
 def run_atlas(task: str, ctx: str = "", state_callback=None) -> str:
     if state_callback: state_callback("ATLAS", "THINKING", task, "#D500F9")

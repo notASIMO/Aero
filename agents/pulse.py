@@ -1,4 +1,4 @@
-﻿import webbrowser
+import webbrowser
 import mss
 from PIL import Image
 from plugins.token_router import call_ai

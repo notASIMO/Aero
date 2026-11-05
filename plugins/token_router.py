@@ -1,4 +1,4 @@
-﻿import re, hashlib, base64, requests, time
+import re, hashlib, base64, requests, time
 from io import BytesIO
 from config import OMNIROUTE_BASE_URL, OMNIROUTE_API_KEY, FREELLMAPI_BASE_URL
 
