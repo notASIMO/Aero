@@ -50,3 +50,10 @@ websockets==16.1.1
 yarl==1.25.1
 pywebview>=5.0
 uiautomation>=2.0.20
+fastapi>=0.115.0
+uvicorn>=0.30.0
+sse-starlette>=2.1.0
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-community>=0.3.0
+langchain-openai>=0.2.0

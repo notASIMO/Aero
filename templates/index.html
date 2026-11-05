@@ -1,63 +1,441 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8"><title>AERO OS // COMMAND DECK</title>
+    <meta charset="UTF-8">
+    <title>AERO OS // ASYNC STREAMING MULTI-AGENT COMMAND DECK</title>
     <style>
-        :root { --glass: rgba(10,16,28,0.75); --glass-border: rgba(0,240,255,0.22); --cyan: #00f0ff; --emerald: #00ff9d; --danger: #ff3b5c; }
+        :root {
+            --glass: rgba(10, 16, 28, 0.82);
+            --glass-border: rgba(0, 240, 255, 0.28);
+            --cyan: #00f0ff;
+            --emerald: #00ff9d;
+            --purple: #c800ff;
+            --amber: #ffb800;
+            --danger: #ff3b5c;
+            --card-bg: rgba(13, 20, 36, 0.75);
+        }
         * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; font-family: 'Segoe UI', system-ui, sans-serif; }
-        body { background: #04070d; height: 100vh; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; padding: 12px; transition: opacity 0.35s ease; }
-        body.transparent-mode { opacity: 0.25; } body.transparent-mode:hover { opacity: 1.0; }
-        .deck { width: 100%; height: 100%; background: var(--glass); backdrop-filter: blur(16px); border: 1px solid var(--glass-border); border-radius: 14px; display: flex; flex-direction: column; padding: 12px; gap: 8px; }
-        .header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--cyan); font-family: 'Consolas', monospace; }
-        .header-right { display: flex; align-items: center; gap: 6px; }
-        .token-pill { background: rgba(0,255,157,0.12); border: 1px solid rgba(0,255,157,0.35); color: var(--emerald); padding: 3px 7px; border-radius: 6px; font-size: 9px; }
-        .off-btn { background: rgba(255,59,92,0.15); border: 1px solid var(--danger); color: var(--danger); border-radius: 6px; padding: 3px 8px; font-size: 9px; font-weight: bold; cursor: pointer; transition: all 0.2s; }
-        .off-btn:hover { background: var(--danger); color: #fff; }
-        .sub-bar { display: flex; justify-content: space-between; font-size: 9px; color: #64748b; font-family: 'Consolas', monospace; padding: 2px 4px; }
-        .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
-        .card { background: rgba(15,23,42,0.7); border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 7px 10px; }
-        .card-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 2px; }
-        .card-name { font-size: 10px; font-weight: bold; color: var(--cyan); font-family: 'Consolas', monospace; }
-        .card-status { font-size: 8px; color: var(--emerald); font-family: 'Consolas', monospace; }
-        .card-task { font-size: 9px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        .feed { flex: 1; background: rgba(3,5,10,0.8); border: 1px solid rgba(0,240,255,0.12); border-radius: 8px; padding: 8px; overflow-y: auto; font-size: 9.5px; color: #a5f3fc; line-height: 1.45; font-family: 'Consolas', monospace; }
-        .input-bar { display: flex; gap: 6px; }
-        .box { flex: 1; background: rgba(15,23,42,0.9); border: 1px solid rgba(255,255,255,0.12); border-radius: 6px; padding: 7px 10px; color: #fff; font-size: 11px; outline: none; }
-        .box:focus { border-color: var(--cyan); }
-        .btn { background: var(--cyan); color: #000; border: none; border-radius: 6px; padding: 0 14px; font-weight: bold; font-size: 10px; cursor: pointer; }
+        body {
+            background: radial-gradient(circle at 50% 20%, #0a1122 0%, #03060c 80%);
+            height: 100vh;
+            overflow: hidden;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 12px;
+            color: #fff;
+        }
+        .deck {
+            width: 100%;
+            height: 100%;
+            background: var(--glass);
+            backdrop-filter: blur(18px);
+            -webkit-backdrop-filter: blur(18px);
+            border: 1px solid var(--glass-border);
+            border-radius: 16px;
+            display: flex;
+            flex-direction: column;
+            padding: 14px;
+            gap: 10px;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.8), inset 0 1px 0 rgba(255,255,255,0.15);
+        }
+        .header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 12px;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+            border-bottom: 1px solid rgba(0, 240, 255, 0.15);
+            padding-bottom: 8px;
+        }
+        .header-left {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            color: var(--cyan);
+            font-weight: 800;
+            letter-spacing: 1px;
+        }
+        .live-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--emerald);
+            box-shadow: 0 0 10px var(--emerald);
+            animation: pulse 2s infinite;
+        }
+        @keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 1; } }
+        .header-right {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .pill {
+            background: rgba(0, 240, 255, 0.1);
+            border: 1px solid rgba(0, 240, 255, 0.3);
+            color: var(--cyan);
+            padding: 3px 8px;
+            border-radius: 6px;
+            font-size: 9.5px;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+        }
+        .pill.hybrid {
+            background: rgba(200, 0, 255, 0.12);
+            border-color: rgba(200, 0, 255, 0.4);
+            color: #e084fc;
+        }
+        .off-btn {
+            background: rgba(255, 59, 92, 0.15);
+            border: 1px solid var(--danger);
+            color: var(--danger);
+            border-radius: 6px;
+            padding: 3px 10px;
+            font-size: 9.5px;
+            font-weight: bold;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .off-btn:hover { background: var(--danger); color: #fff; box-shadow: 0 0 10px var(--danger); }
+        .sub-bar {
+            display: flex;
+            justify-content: space-between;
+            font-size: 9.5px;
+            color: #64748b;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+        }
+        .grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 8px;
+        }
+        .card {
+            background: var(--card-bg);
+            border: 1px solid rgba(255,255,255,0.08);
+            border-radius: 10px;
+            padding: 9px 12px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            transition: all 0.25s ease;
+        }
+        .card.active {
+            border-color: var(--cyan);
+            box-shadow: 0 0 16px rgba(0, 240, 255, 0.25), inset 0 1px 0 rgba(255,255,255,0.2);
+            background: rgba(18, 30, 54, 0.85);
+            transform: translateY(-1px);
+        }
+        .card-top {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .card-name {
+            font-size: 11px;
+            font-weight: 800;
+            color: var(--cyan);
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .badge {
+            font-size: 7.5px;
+            padding: 1px 5px;
+            border-radius: 4px;
+            font-weight: 600;
+            text-transform: uppercase;
+        }
+        .badge.async { background: rgba(0, 240, 255, 0.15); color: var(--cyan); border: 1px solid rgba(0, 240, 255, 0.3); }
+        .badge.langchain { background: rgba(0, 255, 157, 0.15); color: var(--emerald); border: 1px solid rgba(0, 255, 157, 0.3); }
+        .card-status {
+            font-size: 8.5px;
+            color: var(--emerald);
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+            font-weight: 700;
+        }
+        .card-task {
+            font-size: 9.5px;
+            color: #94a3b8;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .stream-view {
+            background: rgba(2, 6, 14, 0.92);
+            border: 1px solid rgba(0, 240, 255, 0.25);
+            border-radius: 10px;
+            padding: 10px 14px;
+            font-size: 10.5px;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+            color: #e2f3ff;
+            line-height: 1.5;
+            min-height: 52px;
+            max-height: 80px;
+            overflow-y: auto;
+            position: relative;
+        }
+        .stream-view .stream-agent {
+            color: var(--cyan);
+            font-weight: bold;
+            margin-right: 6px;
+        }
+        .stream-view .cursor {
+            display: inline-block;
+            width: 7px;
+            height: 12px;
+            background: var(--cyan);
+            margin-left: 3px;
+            vertical-align: middle;
+            animation: blink 0.9s infinite;
+        }
+        @keyframes blink { 0%, 100% { opacity: 0; } 50% { opacity: 1; } }
+        .feed {
+            flex: 1;
+            background: rgba(2, 5, 12, 0.85);
+            border: 1px solid rgba(0, 240, 255, 0.12);
+            border-radius: 10px;
+            padding: 10px 12px;
+            overflow-y: auto;
+            font-size: 10px;
+            color: #7dd3fc;
+            line-height: 1.5;
+            font-family: 'Cascadia Mono', 'Consolas', monospace;
+        }
+        .input-bar {
+            display: flex;
+            gap: 8px;
+        }
+        .box {
+            flex: 1;
+            background: rgba(13, 20, 36, 0.95);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 8px;
+            padding: 9px 14px;
+            color: #fff;
+            font-size: 11.5px;
+            outline: none;
+            transition: all 0.2s;
+        }
+        .box:focus { border-color: var(--cyan); box-shadow: 0 0 12px rgba(0, 240, 255, 0.3); }
+        .btn {
+            background: linear-gradient(135deg, #00d0ff, #00f0ff);
+            color: #020814;
+            border: none;
+            border-radius: 8px;
+            padding: 0 20px;
+            font-weight: 800;
+            font-size: 11px;
+            cursor: pointer;
+            letter-spacing: 0.5px;
+            transition: all 0.2s;
+        }
+        .btn:hover { box-shadow: 0 0 16px rgba(0, 240, 255, 0.5); transform: translateY(-1px); }
+        ::-webkit-scrollbar { width: 5px; }
+        ::-webkit-scrollbar-thumb { background: rgba(0, 240, 255, 0.25); border-radius: 3px; }
     </style>
 </head>
-<body id="body" onclick="document.getElementById('body').classList.remove('transparent-mode')">
+<body>
     <div class="deck">
         <div class="header">
-            <span>⚡ AERO // NEURAL OS</span>
-            <div class="header-right"><span class="token-pill" id="token-badge">0 GEMINI // ∞ FREE</span><button class="off-btn" onclick="fetch('/shutdown',{method:'POST'});window.close()">✕ OFF</button></div>
+            <div class="header-left">
+                <div class="live-dot"></div>
+                <span>AERO OS // ASYNC STREAMING NETWORK</span>
+            </div>
+            <div class="header-right">
+                <span class="pill" id="conn-pill">WS: CONNECTING</span>
+                <span class="pill hybrid">HYBRID: 50% ASYNC | 50% LANGCHAIN</span>
+                <button class="off-btn" onclick="fetch('/shutdown',{method:'POST'});window.close()">✕ OFF</button>
+            </div>
         </div>
-        <div class="sub-bar"><span>WAKE: ALT+SPACE</span><span>KILL DAEMON: ALT+Q</span></div>
-        <div class="grid" id="grid"></div><div class="feed" id="feed"></div>
-        <div class="input-bar"><input type="text" class="box" id="inp" placeholder="Issue directive..." onkeydown="if(event.key==='Enter') sendCmd()"><button class="btn" onclick="sendCmd()">GO</button></div>
+        <div class="sub-bar">
+            <span>BACKEND: FASTAPI ASYNC (SSE + WEBSOCKETS)</span>
+            <span>MEMORY: LANGCHAIN IN-MEMORY STATE + MCP TOOLS</span>
+        </div>
+        
+        <!-- 6 Agent Cards: 3 Async Backend | 3 LangChain MCP -->
+        <div class="grid" id="grid"></div>
+        
+        <!-- Immediate Token Stream Window (0 Wait Time) -->
+        <div class="stream-view" id="stream-box">
+            <span class="stream-agent" id="stream-agent">[AERO]</span>
+            <span id="stream-content">System online. Stream buffer initialized. Awaiting directive...</span>
+            <span class="cursor" id="stream-cursor"></span>
+        </div>
+
+        <!-- Terminal Event Feed -->
+        <div class="feed" id="feed"></div>
+
+        <!-- Command Input Bar -->
+        <div class="input-bar">
+            <input type="text" class="box" id="inp" placeholder="Issue directive (e.g. 'Write a python script', 'Audit git status', 'Search Google for quantum computing')..." onkeydown="if(event.key==='Enter') sendCmd()">
+            <button class="btn" onclick="sendCmd()">DEPLOY</button>
+        </div>
     </div>
+
     <script>
-        const agents = ["AERO", "ATLAS", "NOVA", "SENTINEL", "PULSE", "VIBE"];
+        const agentsConfig = [
+            { name: "AERO", role: "CEO // Voice Router", framework: "Async Backend", type: "async", color: "#00f0ff" },
+            { name: "ATLAS", role: "CTO // Architecture", framework: "Async Backend", type: "async", color: "#c800ff" },
+            { name: "NOVA", role: "VP Eng // VS Code & Files", framework: "LangChain + MCP", type: "langchain", color: "#00ff9d" },
+            { name: "SENTINEL", role: "SecOps // PowerShell", framework: "LangChain + MCP", type: "langchain", color: "#ffb800" },
+            { name: "PULSE", role: "Vision // Web & Screen", framework: "LangChain + Memory", type: "langchain", color: "#ff5500" },
+            { name: "VIBE", role: "OS Ops // Spotify & Media", framework: "Async Backend", type: "async", color: "#1db954" }
+        ];
+
         const grid = document.getElementById("grid");
-        agents.forEach(ag => grid.innerHTML += `<div class="card"><div class="card-top"><span class="card-name">${ag}</span><span class="card-status" id="status-${ag}">IDLE</span></div><div class="card-task" id="task-${ag}">Standby</div></div>`);
-        async function poll() {
-            try {
-                let d = await (await fetch('/state')).json();
-                if(d.telemetry) document.getElementById("token-badge").innerText = `${d.telemetry.current_model.toUpperCase()} (${d.telemetry.tokens_remaining})`;
-                document.getElementById("body").classList.toggle("transparent-mode", d.active_mode === "transparent");
-                let f = document.getElementById("feed"); f.innerHTML = d.logs.join('<br>'); f.scrollTop = f.scrollHeight;
-                for(let [id, st] of Object.entries(d.agents)){
-                    let t=document.getElementById(`task-${id}`), s=document.getElementById(`status-${id}`);
-                    if(t) t.innerText = st.task; if(s){ s.innerText = st.status; s.style.color = st.color; }
+        agentsConfig.forEach(ag => {
+            grid.innerHTML += `
+                <div class="card" id="card-${ag.name}">
+                    <div class="card-top">
+                        <span class="card-name" style="color:${ag.color}">
+                            ${ag.name}
+                            <span class="badge ${ag.type}">${ag.framework}</span>
+                        </span>
+                        <span class="card-status" id="status-${ag.name}">IDLE</span>
+                    </div>
+                    <div class="card-task" id="task-${ag.name}">${ag.role}</div>
+                </div>
+            `;
+        });
+
+        const feed = document.getElementById("feed");
+        const streamBox = document.getElementById("stream-box");
+        const streamAgent = document.getElementById("stream-agent");
+        const streamContent = document.getElementById("stream-content");
+        const connPill = document.getElementById("conn-pill");
+
+        let activeStreaming = false;
+
+        // ====================================================================
+        // REAL-TIME WEBSOCKET WITH ASYNC GENERATOR STREAMING
+        // ====================================================================
+        let ws;
+        function connectWebSocket() {
+            const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+            const wsUrl = `${proto}//${window.location.host}/ws`;
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                connPill.textContent = "WS: LIVE STREAMING";
+                connPill.style.color = "var(--emerald)";
+                connPill.style.borderColor = "var(--emerald)";
+            };
+
+            ws.onmessage = (event) => {
+                try {
+                    const data = JSON.parse(event.data);
+                    handleStreamEvent(data);
+                } catch(e) {}
+            };
+
+            ws.onclose = () => {
+                connPill.textContent = "WS: RECONNECTING";
+                connPill.style.color = "var(--danger)";
+                connPill.style.borderColor = "var(--danger)";
+                setTimeout(connectWebSocket, 1500);
+            };
+
+            ws.onerror = () => {
+                // Fallback to Server-Sent Events (SSE) if WS fails
+                startSSE();
+            };
+        }
+
+        // ====================================================================
+        // SERVER-SENT EVENTS (SSE) FALLBACK
+        // ====================================================================
+        let sse;
+        function startSSE() {
+            if (sse) return;
+            sse = new EventSource('/stream');
+            sse.onmessage = (event) => {
+                try {
+                    const data = JSON.parse(event.data);
+                    handleStreamEvent(data);
+                } catch(e) {}
+            };
+        }
+
+        function handleStreamEvent(data) {
+            if (data.type === "init" && data.state) {
+                renderState(data.state);
+            } else if (data.type === "route") {
+                streamAgent.textContent = `[${data.agent}]`;
+                streamAgent.style.color = getAgentColor(data.agent);
+                streamContent.textContent = `[Routing to ${data.framework}] `;
+                highlightCard(data.agent, true);
+            } else if (data.type === "token") {
+                streamAgent.textContent = `[${data.agent}]`;
+                streamAgent.style.color = getAgentColor(data.agent);
+                streamContent.textContent += data.token;
+                streamBox.scrollTop = streamBox.scrollHeight;
+                const taskEl = document.getElementById(`task-${data.agent}`);
+                if (taskEl) taskEl.textContent = streamContent.textContent.slice(-45);
+            } else if (data.type === "agent_state") {
+                const s = document.getElementById(`status-${data.agent}`);
+                const t = document.getElementById(`task-${data.agent}`);
+                if (s) { s.textContent = data.status; s.style.color = data.color; }
+                if (t && data.task) t.textContent = data.task;
+                highlightCard(data.agent, data.status === "STREAMING" || data.status === "ACTIVE" || data.status === "THINKING");
+            } else if (data.type === "log") {
+                feed.innerHTML += `<br>${data.text}`;
+                feed.scrollTop = feed.scrollHeight;
+            } else if (data.type === "done") {
+                feed.innerHTML += `<br>[DONE] [${data.agent}] ${data.reply.slice(0, 80)}...`;
+                feed.scrollTop = feed.scrollHeight;
+                highlightCard(data.agent, false);
+            }
+        }
+
+        function getAgentColor(name) {
+            const ag = agentsConfig.find(a => a.name === name);
+            return ag ? ag.color : "var(--cyan)";
+        }
+
+        function highlightCard(agentName, active) {
+            agentsConfig.forEach(a => {
+                const c = document.getElementById(`card-${a.name}`);
+                if (c) c.classList.toggle("active", a.name === agentName && active);
+            });
+        }
+
+        function renderState(state) {
+            if (state.logs) {
+                feed.innerHTML = state.logs.join("<br>");
+                feed.scrollTop = feed.scrollHeight;
+            }
+            if (state.agents) {
+                for (let [id, st] of Object.entries(state.agents)) {
+                    const s = document.getElementById(`status-${id}`);
+                    const t = document.getElementById(`task-${id}`);
+                    if (s) { s.textContent = st.status; s.style.color = st.color; }
+                    if (t && st.task) t.textContent = st.task;
                 }
-            }catch(e){}
+            }
         }
-        setInterval(poll, 600);
-        async function sendCmd() {
-            let b = document.getElementById("inp"), c = b.value.trim(); if(!c) return; b.value = "";
-            await fetch('/deploy', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({command: c})});
+
+        function sendCmd() {
+            const inp = document.getElementById("inp");
+            const val = inp.value.trim();
+            if (!val) return;
+            inp.value = "";
+
+            streamContent.textContent = "";
+            streamAgent.textContent = "[DISPATCHING...]";
+
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ action: "deploy", command: val }));
+            } else {
+                fetch('/deploy', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ command: val })
+                });
+            }
         }
+
+        // Start real-time connection on load
+        window.addEventListener("DOMContentLoaded", connectWebSocket);
     </script>
 </body>
 </html>
