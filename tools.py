@@ -1776,7 +1776,7 @@ def launch_app(app_name: str) -> str:
         return "Tell me which app to open, sir."
     ql = q.lower()
     if ql in _APP_ALIASES:
-        cmd = _APP_ALIASES[ql]
+        cmd = get_brave_path() if ql == "brave" else _APP_ALIASES[ql]
         try:
             if cmd.endswith(":"):
                 os.startfile(cmd)
