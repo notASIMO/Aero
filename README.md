@@ -1,54 +1,194 @@
-# 🚀 AERO // NEURAL OS
+<div align="center">
 
-### *The Autonomous, Infinite-Token Multi-Agent AI Company & Desktop Orchestrator*
+# AERO OS
 
-*Jarvis-class local system control meets autonomous multi-agent corporate execution. Zero token limits. Zero bloat. Total OS supremacy.*
+**Voice-First Windows 11 AI Assistant & Skydive Computer-Use OS Agent**
+
+*Translucent Dynamic Island HUD · Talk-or-Type War Room · ~75 ms Offline Piper Jarvis/Ultron Voice · Groq-Primary Tool Calling · Windows UIAutomation · FastAPI / LangChain / MCP Multi-Agent Backend*
+
+[![CI](https://github.com/notASIMO/Aero/actions/workflows/ci.yml/badge.svg)](https://github.com/notASIMO/Aero/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Windows 11](https://img.shields.io/badge/Platform-Windows%2011-0078D4?logo=windows11&logoColor=white)](#requirements)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](LICENSE)
+
+</div>
 
 ---
 
-## ⚡ The Vision
+## About
 
-**AERO** isn't just another chatbot wrapper. It is an autonomous, background-running neural daemon that transforms your Windows laptop into a fully orchestrated AI company. Powered by a local **Zero-Token Reflex Engine**, **Unlimited Free AI Fallbacks**, and **Screen Vision Automation**, Aero manages your entire digital workspace so you never have to lift a finger.
+**Aero OS** is a desktop AI executive and computer-use agent built specifically for Windows 11. It pairs an always-accessible, translucent **Dynamic Island** overlay (`pywebview` + Win32) with an expandable **War Room** command deck, a streaming **Groq-first** LLM & Whisper voice pipeline, local offline neural text-to-speech (**Jarvis** and **Ultron** personas via Piper ONNX), **Windows UIAutomation** browser/OS control, and a continuous **Skydive / Freefall-style screen-action loop** for arbitrary multi-step desktop workflows.
+
+### Key Highlights
+
+- **Apple-Style Dynamic Island + Frosted War Room (`main.py`, `ui.html`)**:
+  - Sits unobtrusively at the top bezel across Windows 11 virtual desktops (`WS_EX_TOOLWINDOW`), surfacing live Windows SMTC media controls (`Playing = 4` / `Paused = 5`), active speech transcripts, countdown timers, and toast notifications without losing user input behind paused media.
+  - Supports adjustable **glass translucency**, click-through **Ghost Mode (`Alt+G` / `WS_EX_TRANSPARENT`)**, pill dragging (`move_island`), hover **"Talk or type"** quick input (`420×164`), and a reworked **2-column War Room (`960×620`)** featuring a 3D WebGL Arc Reactor, non-jumping sticky scrollback, Markdown + code copy blocks, and collapsible tool-trace cards.
+- **Low-Latency Voice Pipeline & Offline Personas (`voice_engine.py`, `main.py`)**:
+  - Adaptive-noise-floor VAD with 450 ms pre-roll, continuous speaker barge-in, prompt-free Groq Whisper STT (`whisper-large-v3-turbo` → `whisper-large-v3` on HTTP 429 → Gemini/Google fallback), and TTS-echo hallucination filtering.
+  - **Offline Piper ONNX Synthesis**: Streams PCM directly through `sounddevice` with **Jarvis** (`en_GB-jarvis-high.onnx`, ~75 ms local synthesis) and **Ultron** (`en_US-ryan-low.onnx` + stateful baritone comb DSP), with `edge-tts`, offline WinRT `SpeechSynthesizer`, and explicit System32 PowerShell SAPI fallbacks.
+- **Groq-Primary Brain & Skydive Computer-Use (`brain.py`, `computer_use.py`)**:
+  - Dynamically discovers active models via Groq `/models`, quarantines 404/429 models, strips leaked `<think>` / `(Note: ...)` artifacts, supports ordinal-only clicking (`ui_click`), and falls back cleanly to Gemini (`gemini-3.8-flash`) only when Groq fails or hits rate limits.
+  - **`skydive_act`**: Continuous screenshot + accessibility-tree computer-use engine (`gemini-2.5-computer-use-preview-10-2025` with structured `gemini-3.8-flash` JSON fallback), virtual-screen 0–999 coordinate denormalization, Win32 `SendInput` (`OUR_TAG = 0x05C7D1FE`), Aero window click exclusion, 2.5 s/6 px click deduplication, unnamed password-field detection, destructive hotkey/label confirmation gates, and `Esc` kill-switch abort.
+- **Deterministic Windows UIAutomation & Self-Healing Bridges (`tools.py`, `overlay.py`)**:
+  - Brave/Chrome tab inspection (`[TAB_TRACE]` diagnostics + URL launch deduplication so commands never spawn runaway duplicate tabs), Spotify & YouTube playback/selection, multi-monitor DWM-aware **window tiling (`arrange_windows`)**, click-through on-screen guidance beams (`overlay.py`), persistent notes, talking timers, file search, **VS Code Antigravity Bridge** (strictly targeting `antigravity.*` and `agy.exe`, never GitHub Copilot), and **Brave Gemini Neon** clipboard-verified handoff.
+- **Async Hybrid Multi-Agent FastAPI + LangChain + MCP Core (`core/`)**:
+  - Coordinates six specialized agents (**AERO**, **ATLAS**, **NOVA**, **SENTINEL**, **PULSE**, **VIBE**) over Server-Sent Events (`/stream`, `/chat/stream`), WebSockets (`/ws`), and 15 native MCP tools (`core/mcp_bridge.py`).
 
 ---
 
-## 🦾 The C-Suite Agent Swarm
+## Architecture
 
-Aero delegates your directives across 6 specialized department heads running in parallel or sequence:
+```mermaid
+flowchart LR
+    Mic["16 kHz Mic + Adaptive VAD\n(Pre-roll + Barge-in)"] --> STT["Groq Whisper STT\n(429 Rotation + Echo Filter)"]
+    Type["Dynamic Island / War Room\n('Talk or type' + Global Hotkeys)"] --> Brain
+    STT --> Brain["AERO Brain (brain.py)\nGroq Native Tools -> Gemini Failover"]
 
-| Call-Sign | Department Role | Primary Capabilities |
+    Brain -->|UI & OS Tools| Tools["tools.py + overlay.py\n(UIA, SMTC, Window Tiling, TAB_TRACE)"]
+    Brain -->|Complex Visual Workflows| Skydive["computer_use.py (Skydive)\n(0-999 Grid + Safety Gates + Esc Abort)"]
+    Brain -->|IDE Self-Heal| Anti["VS Code aero-bridge / agy.exe\n(Antigravity Only)"]
+    Brain -->|Spoken Reply| TTS["voice_engine.py\n(Local Piper Jarvis/Ultron PCM)"]
+
+    FastAPI["core_agent.py + core/server_app.py\n(FastAPI SSE/WS + LangChain + 15 MCP Tools)"] -.-> Tools
+```
+
+---
+
+## Agent Network
+
+| Call-Sign | Role | Domain |
 | --- | --- | --- |
-| **👑 AERO** | CEO & Chief Orchestrator | Voice interface, intent parsing, multi-agent task graph generation, and speech synthesis. |
-| **🧠 ATLAS** | CTO & Deep Reasoning | System architecture, complex algorithmic problem solving, and advanced code logic. |
-| **💻 NOVA** | VP Engineering | Direct code injection into VS Code (Antigravity/Codex) and automated file generation. |
-| **🛡️ SENTINEL** | QA & SecOps | Autonomous terminal execution, git auditing (`git status`, diffs), and safety checks. |
-| **🌐 PULSE** | Research & Vision | Real-time screen analysis, bounding-box UI clicking, and web searches. |
-| **🎛️ VIBE** | OS & Media Operations | Brave tab navigation, Spotify media control, window focus, and hardware telemetry. |
+| **AERO** | Voice Router & Executive | Global hotkeys, VAD wake/live loop, voice/text dispatch, timers |
+| **ATLAS** | LLM & System Reasoning | Model registry failover, notes, response synthesis, architecture eval |
+| **NOVA** | IDE & Self-Healing | VS Code Antigravity WebSocket bridge, `agy.exe` self-heal, workspace file I/O |
+| **SENTINEL** | SecOps & Diagnostics | Guarded PowerShell execution, `git_audit`, file search, system telemetry |
+| **PULSE** | Vision, DOM & Web | Brave UIA clicking, YouTube/Gemini Neon automation, screen vision & Skydive guides |
+| **VIBE** | Media & OS Windowing | Spotify playback, Win11 SMTC media control, virtual desktops, `arrange_windows` tiling |
 
 ---
 
-## 💎 Elite UI & UX Architecture
+## Quickstart
 
-* **Glassmorphism Command Deck:** Built with a translucent frosted-glass aesthetic (`backdrop-filter: blur`), glowing telemetry rings, and custom vector icons.
-* **Smart Glass Transparency Mode:** When Aero executes complex tasks in the background, the deck automatically drops opacity so it never blocks your workspace or code view.
-* **Frameless Native App Mode:** Runs cleanly without a messy browser address bar or tabs.
+### Requirements
+- **Windows 11** (uses Win32 APIs, DWM, WinRT SMTC, and UIAutomation)
+- **Python 3.11+** (tested on Python 3.12)
+- **Brave Browser** (optional, for automated YouTube/Spotify/Gemini Neon tab control)
+- **FFmpeg** (only required if using `.agent/scripts/fetch_reel.py` reel inspection utilities)
+
+### 1. Clone & Install
+```powershell
+git clone https://github.com/notASIMO/Aero.git
+cd Aero
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+### 2. Configure API Keys
+Copy `.env.example` to `.env` and add your **Groq API key**:
+```powershell
+copy .env.example .env
+```
+Edit `.env`:
+```dotenv
+GROQ_API_KEY=gsk_...
+# Optional: enables Skydive visual computer-use, screen vision fallback, and Gemini failover
+GEMINI_API_KEY=
+```
+> **Note on API Quotas**: Chat and Whisper STT always prioritize **Groq** first, and **Piper TTS** runs completely offline (`0` tokens). `GEMINI_API_KEY` (Google AI Studio API quota, separate from consumer Google AI Pro chat) is only used for `screen_vision`, `skydive_act`, or last-resort failover when Groq models are unavailable.
+
+### 3. Download Offline Jarvis / Ultron Voices
+```powershell
+python scripts/download_voices.py
+```
+Downloads `en_GB-jarvis-high.onnx` (~63 MB) and `en_US-ryan-low.onnx` (~63 MB) into `.tts_cache/` (gitignored).
+
+### 4. Launch Aero
+```powershell
+# Start the Dynamic Island + War Room HUD directly
+python main.py
+
+# Or start directly in live hands-free mode
+python main.py --live
+
+# Background Alt+A cold-start watchdog (spawns main.py --live on hotkey)
+pythonw launcher_daemon.py
+
+# Standalone FastAPI + MCP multi-agent server (http://127.0.0.1:8765)
+python core_agent.py
+```
 
 ---
 
-## 🛡️ Zero-Token Infinite Plugin Router
+## Global Hotkeys
 
-Tired of hitting API rate limits? Aero features a 4-layer token protection system:
+| Hotkey | Action |
+| --- | --- |
+| `Alt + A` | Activate **Live Listening** mode (or launch Aero if watchdog is running) |
+| `Alt + S` | Switch to **Standby** passive wake-word listening (`"Hey Aero"` / `"Jarvis"`) |
+| `Alt + G` | Toggle **Ghost Click-Through Mode** (`WS_EX_TRANSPARENT` + 48% translucent pill) |
+| `Alt + Q` | Hard-kill Aero and release audio streams immediately |
 
-1. **Local Reflex Engine (0 Tokens, 2ms):** Common operations (`open spotify`, `play [song]`, `next desktop`, `volume up`, `git status`) execute instantly via local logic without touching any LLM API.
-2. **Unlimited Free AI Fallbacks:** Automatically routes to free-tier endpoints with zero API key prerequisites.
-3. **Smart State Machine:** Remembers context across turns to handle multi-step flows seamlessly.
+---
+
+## VS Code Antigravity Bridge (`extensions/aero-bridge`)
+
+Aero pairs with a local-loopback (`127.0.0.1` on ports `8766` / `8765`) VS Code extension ([extensions/aero-bridge/extension.js](extensions/aero-bridge/extension.js)) that strictly targets **Google Antigravity** commands (`antigravity.panel.focus`, `antigravity.toggleChatFocus`, `antigravity.addFileToChat`, `antigravity.insertSnippet`, `antigravity.startNewConversation`) rather than GitHub Copilot. Direct command execution is restricted to an explicit safe prefix allowlist.
 
 ---
 
-## 🚀 Quick Launch & Activation
+## Safety & Security Guardrails
 
-1. **Wake Hotkey:** Press **`Shift + Alt + Space`** from anywhere in Windows to instantly summon the Command Deck and open your mic.
-2. **Desktop Shortcut:** Double-click **`Aero Live`** on your Desktop to boot the background daemon.
-3. **War Room Dashboard:** Access the live telemetry deck locally at `[http://127.0.0.1:8765](http://127.0.0.1:8765)`.
+- **Skydive Safety Gate**: Normalizes UI labels (Unicode NFKC, invisible-char & separator stripping) to detect risky verbs (`submit`, `delete`, `pay`, `send`, `uninstall`, destructive shell commands) and requires user confirmation—even on composite `"Cancel ... and delete ..."` controls or unnamed `IsPassword` fields.
+- **No Blind Coordinate Guessing**: Windows UIAutomation patterns (`Invoke`, `DoDefaultAction`) and live control rects are preferred cleanly; `tools.py` contains zero hardcoded screen ratios.
+- **MCP Sandbox Guards**: `core/mcp_bridge.py` enforces workspace containment (`BASE_DIR` `commonpath` checks) on file reads/writes and blocks destructive PowerShell patterns before execution.
+- **No Secrets in VCS**: `.env`, runtime `*.log` files, `hud_profile/`, `.tts_cache/`, `*.zip`, and `*.patch` artifacts are excluded in `.gitignore`.
 
 ---
+
+## Testing
+
+Run the full offline-safe unit & integration suite (all external LLM/IDE/hardware hooks mocked safely in CI):
+```powershell
+python -m pytest tests -v
+```
+
+Targeted diagnostics on live Brave UIA DOM elements (Windows):
+```powershell
+python tools.py --diag youtube
+python tools.py --diag spotify
+```
+
+---
+
+## Repository Structure
+
+```text
+Aero/
+├── main.py                     # Win32 Dynamic Island overlay, SMTC polling, VAD/STT pipeline, WebView2 API
+├── ui.html                     # Reworked Dynamic Island hover card + 2-column frosted War Room HUD
+├── brain.py                    # Groq-primary native tool dispatcher, Gemini failover, sanitizer, STT bans
+├── computer_use.py             # Skydive/Freefall continuous screen-action engine & safety gates
+├── voice_engine.py             # Streaming Piper ONNX (Jarvis/Ultron DSP), edge-tts, WinRT & PowerShell TTS
+├── tools.py                    # Windows UIA, Spotify/YouTube [TAB_TRACE], DWM window tiling, Antigravity/Gemini
+├── overlay.py                  # Click-through visual guidance highlight beams & step cards
+├── launcher_daemon.py          # Background hotkey watchdog (Alt+A IPC launcher)
+├── core_agent.py               # Standalone FastAPI async multi-agent runner
+├── core/
+│   ├── server_app.py           # FastAPI /stream (SSE), /ws (WebSocket), /state, /deploy endpoints
+│   ├── unified_agents.py       # 6-agent LangChain memory + async token streaming implementations
+│   ├── mcp_bridge.py           # 15-tool in-process MCP server & path-safe executors
+│   └── async_llm.py            # Async streaming httpx client across event loops
+├── extensions/aero-bridge/     # Loopback VS Code extension strictly targeting Antigravity commands
+├── scripts/download_voices.py  # Helper to fetch offline Piper Jarvis & Ultron ONNX voices
+├── tests/                      # Automated pytest suite (95 tests across desktop UI, brain, tools, Skydive, MCP)
+├── requirements.txt            # Python runtime and test dependencies
+└── .env.example                # Environment variable template
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aero-os"
+version = "9.0.0"
+description = "Voice-first Windows 11 AI assistant and Skydive computer-use OS agent with Dynamic Island HUD, offline Piper Jarvis/Ultron TTS, UIAutomation, and FastAPI/LangChain MCP backend."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [{ name = "Devang (notASIMO)" }]
+keywords = ["windows-11", "ai-agent", "voice-assistant", "computer-use", "dynamic-island", "piper-tts", "groq", "uiautomation", "mcp", "langchain"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
