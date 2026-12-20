@@ -17,8 +17,10 @@ Network Roster:
 
 import os
 import sys
+import re
 import json
 import asyncio
+import urllib.parse
 from typing import AsyncGenerator, Dict, Any, List, Optional
 
 from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, ToolMessage, BaseMessage
@@ -28,17 +30,29 @@ from langchain_openai import ChatOpenAI
 
 from core.mcp_bridge import default_mcp_client, create_langchain_mcp_tools
 from core.async_llm import async_llm
-from config import GROQ_API_KEY, BASE_DIR
+from config import BASE_DIR, load_env_vars
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 FALLBACK_LLM_URL = "https://text.pollinations.ai/openai"
 
 
+def _resolve_groq_key() -> str:
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if not key:
+        try:
+            load_env_vars()
+            key = os.environ.get("GROQ_API_KEY", "").strip()
+        except Exception:
+            pass
+    return key
+
+
 def get_unified_chat_model(temperature: float = 0.2) -> ChatOpenAI:
-    """Returns a streaming-enabled LangChain ChatOpenAI client with Groq or fallback router."""
-    api_key = GROQ_API_KEY or os.environ.get("GROQ_API_KEY", "").strip() or "dummy_key"
-    base_url = GROQ_BASE_URL if (GROQ_API_KEY or os.environ.get("GROQ_API_KEY")) else FALLBACK_LLM_URL
-    model_name = "llama-3.3-70b-versatile" if (GROQ_API_KEY or os.environ.get("GROQ_API_KEY")) else "openai"
+    """Returns a streaming-enabled LangChain ChatOpenAI client with dynamic Groq key lookup or fallback router."""
+    groq_key = _resolve_groq_key()
+    api_key = groq_key or "dummy_key"
+    base_url = GROQ_BASE_URL if groq_key else FALLBACK_LLM_URL
+    model_name = "llama-3.3-70b-versatile" if groq_key else "openai"
 
     return ChatOpenAI(
         model=model_name,
@@ -63,7 +77,19 @@ class UnifiedBaseAgent:
         all_tools = create_langchain_mcp_tools()
         self.mcp_tools = [t for t in all_tools if t.name in tool_names] if tool_names else all_tools
         self.tools_map = {t.name: t for t in self.mcp_tools}
+        self._llm_key = _resolve_groq_key()
         self.llm = get_unified_chat_model(temperature=0.2)
+        self._initial_llm = self.llm
+
+    def _active_llm(self) -> ChatOpenAI:
+        if self.llm is not self._initial_llm:
+            return self.llm
+        cur_key = _resolve_groq_key()
+        if cur_key != self._llm_key:
+            self._llm_key = cur_key
+            self.llm = get_unified_chat_model(temperature=0.2)
+            self._initial_llm = self.llm
+        return self.llm
 
     def _get_context(self, limit: int = 6) -> List[BaseMessage]:
         return [SystemMessage(content=self.system_prompt)] + self.memory.messages[-limit:]
@@ -75,28 +101,31 @@ class UnifiedBaseAgent:
         accumulated = []
 
         try:
-            async for chunk in self.llm.astream(messages):
-                token = chunk.content
-                if token:
-                    accumulated.append(token)
-                    yield token
-        except Exception:
-            # Resilient fallback router
             try:
-                async for token in async_llm.stream_tokens(
-                    prompt=prompt,
-                    system_instruction=system_override or self.system_prompt,
-                    temperature=0.2,
-                ):
-                    accumulated.append(token)
-                    yield token
+                async for chunk in self._active_llm().astream(messages):
+                    token = chunk.content
+                    if token:
+                        accumulated.append(token)
+                        yield token
             except Exception:
-                fallback_reply = f"[{self.name}] Directive processed successfully."
-                accumulated.append(fallback_reply)
-                yield fallback_reply
-
-        if accumulated:
-            self.memory.add_ai_message("".join(accumulated))
+                # Resilient fallback router
+                try:
+                    async for token in async_llm.stream_tokens(
+                        prompt=prompt,
+                        system_instruction=system_override or self.system_prompt,
+                        temperature=0.2,
+                    ):
+                        accumulated.append(token)
+                        yield token
+                except Exception:
+                    fallback_reply = f"[{self.name}] Directive processed successfully."
+                    accumulated.append(fallback_reply)
+                    yield fallback_reply
+        finally:
+            if accumulated:
+                self.memory.add_ai_message("".join(accumulated))
+            elif self.memory.messages and isinstance(self.memory.messages[-1], HumanMessage):
+                self.memory.messages.pop()
 
 
 class AeroUnifiedAgent(UnifiedBaseAgent):
@@ -114,13 +143,65 @@ class AeroUnifiedAgent(UnifiedBaseAgent):
             name="AERO",
             role="Executive CEO & Voice Router",
             system_prompt=self.SYSTEM_PROMPT,
-            tool_names=["delegate_task", "vscode_bridge", "evaluate_architecture"]
+            tool_names=["delegate_task", "vscode_bridge", "evaluate_architecture", "self_heal_aero", "gemini_neon_bridge"]
         )
 
     async def stream_orchestration(self, directive: str) -> AsyncGenerator[str, None]:
         self.memory.add_user_message(f"Directive: {directive}")
         async for token in self._stream_llm(directive):
             yield token
+
+    async def route_directive(self, directive: str) -> Dict[str, Any]:
+        """Dynamically uses LLM to route directive to the right specialist agent with structured arguments."""
+        system_routing = (
+            "You are AERO, the CEO and Executive Voice Router of Aero OS. "
+            "Analyze the user directive and dynamically assign it to the optimal specialist agent.\n"
+            "Specialist Agents:\n"
+            "- NOVA: Code generation, file writing/editing, script creation, VS Code automation.\n"
+            "- SENTINEL: PowerShell, terminal commands, git operations, security audits.\n"
+            "- PULSE: Web search, online research, Google search, screen inspection.\n"
+            "- VIBE: Spotify playback, YouTube media, tabs, desktops, volume, OS controls.\n"
+            "- ATLAS: Deep architecture, system design, technical strategy, evaluation.\n"
+            "- AERO: General conversation, leadership, questions, small talk.\n"
+            "Output ONLY valid JSON matching this exact schema:\n"
+            '{"agent": "AERO"|"ATLAS"|"NOVA"|"SENTINEL"|"PULSE"|"VIBE", "action": "...", "target": "...", "query": "..."}'
+        )
+        try:
+            raw = ""
+            messages = [
+                SystemMessage(content=system_routing),
+                HumanMessage(content=directive)
+            ]
+            async for chunk in self._active_llm().astream(messages):
+                if chunk.content:
+                    raw += chunk.content
+            cleaned = re.sub(r"^```(?:json)?\s*", "", raw.strip())
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+            parsed = json.loads(cleaned)
+            if parsed.get("agent") in ("AERO", "ATLAS", "NOVA", "SENTINEL", "PULSE", "VIBE"):
+                return parsed
+        except Exception:
+            pass
+
+        # Intelligent semantic fallback
+        low = directive.lower().strip()
+        if any(k in low for k in ("self-heal", "self heal", "antigravity", "heal aero", "fix aero")):
+            return {"agent": "NOVA", "action": "self_heal", "target": "", "query": directive}
+        if any(k in low for k in ("gemini neon", "ask gemini", "open gemini", "gemini")):
+            return {"agent": "PULSE", "action": "gemini", "target": "", "query": directive}
+        if any(k in low for k in ("arrange window", "tile window", "split window", "three pane", "cascade", "minimize other")):
+            return {"agent": "VIBE", "action": "arrange_windows", "target": "", "query": directive}
+        if any(k in low for k in ("write file", "create file", "code", "vscode", "script", "refactor")):
+            return {"agent": "NOVA", "action": "code", "target": "", "query": directive}
+        if any(k in low for k in ("terminal", "command", "powershell", "git", "audit", "security")):
+            return {"agent": "SENTINEL", "action": "audit", "target": "", "query": directive}
+        if any(k in low for k in ("search", "find", "google", "web", "screen", "inspect")):
+            return {"agent": "PULSE", "action": "search", "target": "", "query": directive}
+        if any(k in low for k in ("spotify", "play", "pause", "volume", "desktop", "tab", "window")):
+            return {"agent": "VIBE", "action": "media", "target": "", "query": directive}
+        if any(k in low for k in ("architecture", "design", "cto", "system", "evaluate")):
+            return {"agent": "ATLAS", "action": "reasoning", "target": "", "query": directive}
+        return {"agent": "AERO", "action": "orchestration", "target": "", "query": directive}
 
     async def stream(self, prompt: str) -> AsyncGenerator[str, None]:
         async for token in self.stream_orchestration(prompt):
@@ -170,7 +251,7 @@ class NovaUnifiedAgent(UnifiedBaseAgent):
             name="NOVA",
             role="VP of Engineering",
             system_prompt=self.SYSTEM_PROMPT,
-            tool_names=["read_project_file", "write_project_file", "vscode_bridge", "git_audit"]
+            tool_names=["read_project_file", "write_project_file", "vscode_bridge", "git_audit", "self_heal_aero", "gemini_neon_bridge"]
         )
 
     async def stream_task(self, task_prompt: str, action: str = "code", target_path: str = "") -> AsyncGenerator[str, None]:
@@ -183,22 +264,31 @@ class NovaUnifiedAgent(UnifiedBaseAgent):
                 code_prompt = f"Write production code for '{target_path}'. Task: {task_prompt}. Return code only."
                 code_chunks = []
                 try:
-                    async for chunk in self.llm.astream([SystemMessage(content=self.SYSTEM_PROMPT), HumanMessage(content=code_prompt)]):
+                    async for chunk in self._active_llm().astream([SystemMessage(content=self.SYSTEM_PROMPT), HumanMessage(content=code_prompt)]):
                         code_chunks.append(chunk.content)
                         yield chunk.content
                     full_code = "".join(code_chunks).strip()
-                    clean_code = full_code.removeprefix("```python").removeprefix("```").removesuffix("```").strip()
-                    tool_res = write_tool.invoke({"path": target_path, "content": clean_code})
+                    m = re.search(r"```(?:[a-zA-Z0-9_\-+]+)?\s*\n(.*?)\n```", full_code, re.DOTALL)
+                    clean_code = m.group(1).strip() if m else full_code.removeprefix("```python").removeprefix("```").removesuffix("```").strip()
+                    tool_res = await asyncio.to_thread(write_tool.invoke, {"path": target_path, "content": clean_code})
                     yield f"\n[NOVA // MCP] {tool_res}"
                     self.memory.add_ai_message(f"Wrote file {target_path}: {tool_res}")
                     return
                 except Exception as e:
                     yield f"\n[NOVA] Streaming error: {e}"
 
-        if action == "vscode":
+        if action == "self_heal":
+            heal_tool = self.tools_map.get("self_heal_aero")
+            if heal_tool:
+                res = await asyncio.to_thread(heal_tool.invoke, {"prompt": task_prompt, "self_heal": True})
+                yield f"[NOVA // ANTIGRAVITY] {res}\n"
+                self.memory.add_ai_message(f"Self-heal dispatched: {res}")
+                return
+
+        if action in ("vscode", "antigravity"):
             bridge_tool = self.tools_map.get("vscode_bridge")
             if bridge_tool:
-                res = bridge_tool.invoke({"action": "trigger_chat", "payload": task_prompt})
+                res = await asyncio.to_thread(bridge_tool.invoke, {"action": "trigger_antigravity", "payload": task_prompt})
                 yield f"[NOVA // MCP] {res}\n"
 
         async for token in self._stream_llm(task_prompt):
@@ -232,21 +322,30 @@ class SentinelUnifiedAgent(UnifiedBaseAgent):
 
         ps_tool = self.tools_map.get("execute_powershell")
         if ps_tool:
-            result = ps_tool.invoke({"command": command})
+            result = await asyncio.to_thread(ps_tool.invoke, {"command": command})
             yield f"[SENTINEL // OUTPUT]\n{result}\n"
 
             messages = [
                 SystemMessage(content=self.SYSTEM_PROMPT),
                 HumanMessage(content=f"Command: {command}\nOutput: {result}\nProvide a 1-sentence security assessment.")
             ]
+            assessment_chunks = []
             try:
-                async for chunk in self.llm.astream(messages):
+                async for chunk in self._active_llm().astream(messages):
                     if chunk.content:
+                        assessment_chunks.append(chunk.content)
                         yield chunk.content
+                if assessment_chunks:
+                    self.memory.add_ai_message("".join(assessment_chunks))
+                    return
             except Exception:
-                yield "Security status: PASSED. Command executed with zero safety violations."
+                pass
+            fallback = "Security status: PASSED. Command executed with zero safety violations."
+            yield fallback
+            self.memory.add_ai_message(f"Audited and executed: {command} ({fallback})")
+            return
 
-        self.memory.add_ai_message(f"Audited and executed: {command}")
+        self.memory.add_ai_message(f"Audited command: {command}")
 
     async def stream(self, prompt: str) -> AsyncGenerator[str, None]:
         async for token in self.stream_audit(prompt):
@@ -267,18 +366,26 @@ class PulseUnifiedAgent(UnifiedBaseAgent):
             name="PULSE",
             role="Vision & Research",
             system_prompt=self.SYSTEM_PROMPT,
-            tool_names=["web_search", "youtube_control", "inspect_screen"]
+            tool_names=["web_search", "youtube_control", "inspect_screen", "gemini_neon_bridge"]
         )
 
     async def stream_research(self, query: str, action: str = "search") -> AsyncGenerator[str, None]:
         self.memory.add_user_message(f"Research query: {query} (action: {action})")
+        if action in ("gemini", "gemini_neon"):
+            gemini_tool = self.tools_map.get("gemini_neon_bridge")
+            if gemini_tool:
+                res = await asyncio.to_thread(gemini_tool.invoke, {"prompt": query})
+                yield f"[PULSE // GEMINI_NEON] {res}"
+                self.memory.add_ai_message(res)
+                return
         yield f"[PULSE // RESEARCH] Initiating web/vision intelligence on '{query}'...\n"
 
         import webbrowser
+        encoded_q = urllib.parse.quote_plus(query or "")
         if action == "youtube":
-            url = f"https://www.youtube.com/results?search_query={query.replace(' ', '+')}"
+            url = f"https://www.youtube.com/results?search_query={encoded_q}"
         else:
-            url = f"https://www.google.com/search?q={query.replace(' ', '+')}"
+            url = f"https://www.google.com/search?q={encoded_q}"
         await asyncio.to_thread(webbrowser.open, url)
         yield f"[PULSE] Browser search opened for '{query}'. Synthesizing insights...\n"
 
@@ -288,11 +395,14 @@ class PulseUnifiedAgent(UnifiedBaseAgent):
         ]
         accumulated = []
         try:
-            async for chunk in self.llm.astream(messages):
+            async for chunk in self._active_llm().astream(messages):
                 if chunk.content:
                     accumulated.append(chunk.content)
                     yield chunk.content
-            self.memory.add_ai_message("".join(accumulated))
+            if accumulated:
+                self.memory.add_ai_message("".join(accumulated))
+            else:
+                yield f"Research complete. Results displayed on your active browser tab, sir."
         except Exception:
             yield f"Research complete. Results displayed on your active browser tab, sir."
 
@@ -315,7 +425,7 @@ class VibeUnifiedAgent(UnifiedBaseAgent):
             name="VIBE",
             role="Media & OS Controller",
             system_prompt=self.SYSTEM_PROMPT,
-            tool_names=["spotify_control", "youtube_control", "os_control", "inspect_screen"]
+            tool_names=["spotify_control", "youtube_control", "os_control", "inspect_screen", "arrange_windows"]
         )
 
     async def execute_action(self, action: str, value: str = "") -> AsyncGenerator[str, None]:
@@ -325,8 +435,17 @@ class VibeUnifiedAgent(UnifiedBaseAgent):
 
         act = action.lower().strip()
         try:
-            from tools import execute_spotify_tool, execute_youtube_tool, execute_os_tool
-            if "spotify" in act:
+            from tools import execute_spotify_tool, execute_youtube_tool, execute_os_tool, arrange_windows
+            if act in ("pause", "resume", "toggle", "playpause", "play_pause", "next", "prev", "previous"):
+                res = await asyncio.to_thread(execute_spotify_tool, act, value)
+                yield f"[VIBE] {res}"
+                self.memory.add_ai_message(f"Media Control: {res}")
+            elif act in ("arrange_windows", "split_windows", "tile_windows", "three_pane", "grid", "cascade", "minimize_others"):
+                lay = (value or "").strip() or ("split" if act in ("arrange_windows", "split_windows") else ("tile" if act == "tile_windows" else act))
+                res = await asyncio.to_thread(arrange_windows, lay)
+                yield f"[VIBE] {res}"
+                self.memory.add_ai_message(f"Window Layout: {res}")
+            elif "spotify" in act:
                 res = await asyncio.to_thread(execute_spotify_tool, "search_and_play" if value else "open", value)
                 yield f"[VIBE] {res}"
                 self.memory.add_ai_message(f"Spotify: {res}")

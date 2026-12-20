@@ -154,7 +154,7 @@ def process_deterministic_command(prompt: str) -> str | None:
             force_activate_window(matches[0]["win"])
             pyautogui.hotkey("ctrl", "t")
         else:
-            open_in_brave("[https://www.google.com](https://www.google.com)")
+            open_in_brave("https://www.google.com")
         return "Opened a new tab in Brave, sir."
 
     if any(k in p for k in ("close tab", "close this tab", "shut tab")):
@@ -195,7 +195,7 @@ def process_deterministic_command(prompt: str) -> str | None:
     # -------------------------------------------------------------------------
     # 1. Open Spotify (without song name yet)
     if re.match(r"^(?:open|launch|start|go to)\s+spotify(?:\s+on\s+brave|\s+in\s+brave)?$", p):
-        return handle_open_app_with_detection("spotify", "[https://open.spotify.com](https://open.spotify.com)")
+        return handle_open_app_with_detection("spotify", "https://open.spotify.com")
 
     # 2. Play first/second/third video on YouTube
     if any(k in p for k in ("first video", "1st video", "second video", "2nd video", "third video", "play the video", "click the video")):
@@ -209,7 +209,7 @@ def process_deterministic_command(prompt: str) -> str | None:
         return search_on_open_youtube(m_yt_search.group(1).strip())
 
     if re.match(r"^(?:open|launch|start|go to)\s+youtube(?:\s+on\s+brave|\s+in\s+brave)?$", p):
-        return handle_open_app_with_detection("youtube", "[https://www.youtube.com](https://www.youtube.com)")
+        return handle_open_app_with_detection("youtube", "https://www.youtube.com")
 
     # 4. If YouTube is active and user says "search [X]" or "type [X] in search bar"
     if session_state.get("active_context") == "youtube" and any(p.startswith(w) for w in ("search ", "type ", "find ", "look for ")):
@@ -232,7 +232,7 @@ def process_deterministic_command(prompt: str) -> str | None:
 
     # 7. Open Brave / Website on Brave
     if p in ("open brave", "launch brave"):
-        return handle_open_app_with_detection("brave", "[https://www.google.com](https://www.google.com)")
+        return handle_open_app_with_detection("brave", "https://www.google.com")
 
     return None
 

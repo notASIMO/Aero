@@ -2,9 +2,19 @@
 venv/
 __pycache__/
 *.pyc
+*.log
+*.zip
+*.patch
 tts_*.mp3
 aero.pid
-aero_runtime.log
+@AutomationLog.txt
 powershell.bat
-powershell.bat
+.agent/tmp_reel/
+.agent/cookies.txt
+.agent/scripts/__pycache__/
+aero_notes.json
+.tts_cache/
+hud_profile/
+scratch/
+
 

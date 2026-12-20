@@ -13,16 +13,46 @@ Run `python tools.py --diag spotify|youtube` on Windows to dump what the UIA lay
 """
 import os
 import re
+import io
 import sys
+import math
 import time
+import json
+import shlex
+import shutil
+import base64
 import ctypes
 import difflib
+import contextlib
+import threading
 import subprocess
 import urllib.parse
+import webbrowser
 from ctypes import wintypes
 
 IS_WIN = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+COMMS_LOG_FILE = os.path.join(BASE_DIR, "aero_comms_history.log")
+POWERSHELL_EXE = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+AGY_EXE = os.path.join(os.path.expanduser("~"), ".gemini", "bin", "agy.exe")
+_trace_lock = threading.Lock()
+
+
+def _log_comms_line(tag: str, detail: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] [{tag}]: {detail}\n"
+    try:
+        with _trace_lock:
+            with open(COMMS_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception:
+        pass
+
+
+def _tab_trace(event: str, detail: str = "") -> None:
+    """Append structured browser/tab telemetry to aero_comms_history.log."""
+    _log_comms_line("TAB_TRACE", f"{event} | {detail}")
 
 if IS_WIN:
     try:
@@ -35,10 +65,34 @@ if IS_WIN:
 
 try:
     import uiautomation as auto
+    from uiautomation import uiautomation as _uia
+    try:
+        from comtypes.gen import UIAutomationClient as _uac
+        _TREE_SCOPE_DESCENDANTS = getattr(_uac, "TreeScope_Descendants", 4)
+    except Exception:
+        _TREE_SCOPE_DESCENDANTS = 4
     HAS_UIA = IS_WIN
 except Exception:  # not installed / not Windows
     auto = None
+    _uia = None
+    _TREE_SCOPE_DESCENDANTS = 4
     HAS_UIA = False
+
+
+def com_thread_scope():
+    """Initialize COM/UIA on background worker threads cleanly."""
+    if HAS_UIA and _uia is not None and hasattr(_uia, "UIAutomationInitializerInThread"):
+        return _uia.UIAutomationInitializerInThread()
+    return contextlib.nullcontext()
+
+
+def _uia_ctrl_from_handle(hwnd: int):
+    if not HAS_UIA or not hwnd:
+        return None
+    try:
+        return auto.ControlFromHandle(hwnd)
+    except Exception:
+        return None
 
 user32 = ctypes.windll.user32 if IS_WIN else None
 
@@ -53,20 +107,35 @@ _ORD_WORDS = {
     "fourth": 3, "4th": 3, "4": 3, "four": 3,
     "fifth": 4, "5th": 4, "5": 4, "five": 4,
     "sixth": 5, "6th": 5, "6": 5, "six": 5,
+    "seventh": 6, "7th": 6, "7": 6, "seven": 6,
+    "eighth": 7, "8th": 7, "8": 7, "eight": 7,
+    "ninth": 8, "9th": 8, "9": 8, "nine": 8,
+    "tenth": 9, "10th": 9, "10": 9, "ten": 9,
 }
 _LAST_WORDS = {"last", "final", "bottom", "end"}
+_NUM_ORD_RE = re.compile(r"^(\d+)(?:st|nd|rd|th)?$")
 
 
 def resolve_ordinal(ordinal, total: int) -> int:
     """Map 'first'/'second'/'last'/... to a list index. Empty or unknown -> first."""
     if total <= 0:
         return 0
-    words = re.findall(r"[a-z0-9]+", str(ordinal or "").lower())
+    raw = str(ordinal or "").lower().strip()
+    if not raw:
+        return 0
+    if "second to last" in raw or "penultimate" in raw:
+        return max(0, total - 2)
+    words = re.findall(r"[a-z0-9]+", raw)
     if any(w in _LAST_WORDS for w in words):
         return total - 1
     for w in words:
         if w in _ORD_WORDS:
             return min(_ORD_WORDS[w], total - 1)
+        m = _NUM_ORD_RE.match(w)
+        if m:
+            n = int(m.group(1))
+            if n >= 1:
+                return min(n - 1, total - 1)
     return 0
 
 
@@ -117,22 +186,84 @@ def spotify_play_label(name: str) -> str:
 # ----------------------------------------------------------------------------
 # Win32 helpers (keys, windows, focus)
 # ----------------------------------------------------------------------------
-VK = {"ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "tab": 0x09, "enter": 0x0D,
-      "left": 0x25, "right": 0x27, "pgup": 0x21, "pgdn": 0x22,
-      "w": 0x57, "t": 0x54, "playpause": 0xB3, "next": 0xB0, "prev": 0xB1,
-      "volup": 0xAF, "voldown": 0xAE, "mute": 0xAD}
+VK = {
+    "ctrl": 0x11, "shift": 0x10, "alt": 0x12, "win": 0x5B, "tab": 0x09, "enter": 0x0D,
+    "esc": 0x1B, "escape": 0x1B, "space": 0x20, "back": 0x08, "backspace": 0x08,
+    "delete": 0x2E, "del": 0x2E, "insert": 0x2D, "ins": 0x2D, "printscreen": 0x2C, "capslock": 0x14,
+    "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28, "pgup": 0x21, "pgdn": 0x22, "home": 0x24, "end": 0x23,
+    "=": 0xBB, "plus": 0xBB, "-": 0xBD, "minus": 0xBD, "/": 0xBF, ",": 0xBC, ".": 0xBE,
+    **{f"f{i}": 0x6F + i for i in range(1, 13)},
+    "playpause": 0xB3, "next": 0xB0, "prev": 0xB1, "volup": 0xAF, "voldown": 0xAE, "mute": 0xAD,
+    **{chr(c): c - 32 for c in range(ord("a"), ord("z") + 1)},
+    **{chr(c): c for c in range(ord("0"), ord("9") + 1)},
+}
+_EXTENDED_VKS = {
+    "win", "left", "up", "right", "down", "pgup", "pgdn", "home", "end",
+    "insert", "ins", "delete", "del", "printscreen",
+    "playpause", "next", "prev", "volup", "voldown", "mute",
+}
+
+
+OUR_TAG = 0x05C7D1FE
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+_KEYEVENTF_KEYUP = 0x0002
+_KEYEVENTF_UNICODE = 0x0004
+_INPUT_KEYBOARD = 1
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", wintypes.LONG),
+        ("dy", wintypes.LONG),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("mi", _MOUSEINPUT), ("ki", _KEYBDINPUT)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
 
 
 def press(*names: str):
-    """Press a key chord using hardware-level key events (media keys, Ctrl+W, ...)."""
+    """Press a key chord using hardware-level SendInput events tagged with OUR_TAG."""
     if not IS_WIN:
         return
-    codes = [VK[n] for n in names]
-    for c in codes:
-        user32.keybd_event(c, 0, 0, 0)
-    for c in reversed(codes):
-        user32.keybd_event(c, 0, 2, 0)
+    items = [(VK[n], _KEYEVENTF_EXTENDEDKEY if n in _EXTENDED_VKS else 0) for n in names if n in VK]
+    if not items:
+        return
+    events = []
+    for c, ext in items:
+        events.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(c, 0, ext, 0, OUR_TAG))))
+    for c, ext in reversed(items):
+        events.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(c, 0, ext | _KEYEVENTF_KEYUP, 0, OUR_TAG))))
+    arr = (_INPUT * len(events))(*events)
+    user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
     time.sleep(0.03)
+
+
+def is_hwnd_cloaked(h: int) -> bool:
+    try:
+        val = wintypes.DWORD()
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(h, 14, ctypes.byref(val), ctypes.sizeof(val))
+        return res == 0 and bool(val.value)
+    except Exception:
+        return False
 
 
 def list_top_windows() -> list[dict]:
@@ -151,7 +282,7 @@ def list_top_windows() -> list[dict]:
             user32.GetClassNameW(h, cls, 256)
             pid = wintypes.DWORD()
             user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
-            out.append({"hwnd": h, "title": buf.value, "cls": cls.value, "pid": pid.value})
+            out.append({"hwnd": h, "title": buf.value, "cls": cls.value, "pid": pid.value, "cloaked": is_hwnd_cloaked(h)})
         return True
 
     user32.EnumWindows(proc(cb), 0)
@@ -160,8 +291,10 @@ def list_top_windows() -> list[dict]:
 
 def find_windows_by_title(keyword: str) -> list[dict]:
     kw = keyword.lower().strip()
-    return [w for w in list_top_windows()
-            if w["title"] and kw in w["title"].lower() and "aeroos" not in w["title"].lower()]
+    matches = [w for w in list_top_windows()
+               if w["title"] and kw in w["title"].lower() and "aeroos" not in w["title"].lower()]
+    # Prioritize active desktop (uncloaked) windows first
+    return sorted(matches, key=lambda w: 1 if w.get("cloaked") else 0)
 
 
 def focus_hwnd(hwnd: int) -> bool:
@@ -170,15 +303,26 @@ def focus_hwnd(hwnd: int) -> bool:
     try:
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if user32.GetForegroundWindow() == hwnd:
+            return True
         fg = user32.GetForegroundWindow()
         cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
         fg_tid = user32.GetWindowThreadProcessId(fg, None)
-        user32.AttachThreadInput(cur_tid, fg_tid, True)
-        user32.keybd_event(0x12, 0, 0, 0)          # ALT tap lifts the foreground lock
-        user32.keybd_event(0x12, 0, 2, 0)
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-        user32.AttachThreadInput(cur_tid, fg_tid, False)
+        attached = False
+        try:
+            if fg_tid and fg_tid != cur_tid:
+                attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+            if user32.GetForegroundWindow() != hwnd:
+                # Fallback Alt tap lifts stubborn foreground locks without activating menu bars unnecessarily
+                user32.keybd_event(0x12, 0, 0, 0)
+                user32.keybd_event(0x12, 0, 2, 0)
+                user32.BringWindowToTop(hwnd)
+                user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
         time.sleep(0.12)
         return user32.GetForegroundWindow() == hwnd
     except Exception:
@@ -194,9 +338,59 @@ def get_brave_path() -> str:
     return "brave"
 
 
-def launch_brave_new_tab(url: str):
+def normalize_url(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return "https://www.google.com"
+    if s.startswith(("http://", "https://")):
+        return s
+    return "https://" + s.lstrip("/")
+
+
+_tab_launch_lock = threading.Lock()
+_last_tab_launch: dict = {"url": "", "ts": 0.0, "ok": True}
+
+
+def _tab_dedup_key(url: str) -> str:
+    s = normalize_url(url).strip()
+    try:
+        p = urllib.parse.urlparse(s)
+        host = p.netloc.lower()
+        if host.startswith("www."):
+            host = host[4:]
+        path = (p.path or "/").rstrip("/") or "/"
+        q = f"?{p.query}" if p.query else ""
+        return f"{host}{path}{q}"
+    except Exception:
+        return s.rstrip("/").lower()
+
+
+def launch_brave_new_tab(url: str, dedup: bool = True):
     """With Brave running this opens a NEW tab in the last active window (never reuses a tab)."""
-    subprocess.Popen([get_brave_path(), url], creationflags=CREATE_NO_WINDOW)
+    target_url = normalize_url(url) if (url or "").strip() else "https://www.google.com"
+    dedup_key = _tab_dedup_key(target_url)
+    brave = get_brave_path()
+    with _tab_launch_lock:
+        now = time.time()
+        if dedup and _last_tab_launch["url"] == dedup_key and (now - _last_tab_launch["ts"]) < 2.5:
+            _tab_trace("SKIP_DUP_TAB", f"url={target_url} dt={now - _last_tab_launch['ts']:.2f}s")
+            return True
+        try:
+            subprocess.Popen([brave, target_url], creationflags=CREATE_NO_WINDOW)
+            _last_tab_launch.update({"url": dedup_key, "ts": time.time(), "ok": True})
+            _tab_trace("LAUNCH_TAB", f"brave={brave} url={target_url}")
+            return True
+        except Exception as e:
+            _tab_trace("LAUNCH_TAB_ERR", f"brave={brave} url={target_url} err={e}")
+            try:
+                opened = webbrowser.open(target_url)
+                _last_tab_launch.update({"url": dedup_key, "ts": time.time(), "ok": bool(opened)})
+                _tab_trace("LAUNCH_TAB_FALLBACK", f"webbrowser url={target_url} ok={opened}")
+                return bool(opened)
+            except Exception as e2:
+                _last_tab_launch["ok"] = False
+                _tab_trace("LAUNCH_TAB_FAIL", f"url={target_url} err={e2}")
+                return False
 
 
 def wait_for(fn, timeout: float, interval: float = 0.2):
@@ -220,31 +414,51 @@ def _ct(name: str):
     return getattr(auto.ControlType, name)
 
 
-def uia_find(root, *, control_type: str = "", class_name: str = "", first: bool = False):
+def uia_find(
+    root,
+    *,
+    control_type: str = "",
+    control_types: tuple[str, ...] | list[str] = (),
+    class_name: str = "",
+    first: bool = False,
+):
     """Native UIA FindAll/FindFirst (fast). Falls back to a bounded tree walk."""
-    if not HAS_UIA or root is None:
+    if not HAS_UIA or root is None or _uia is None:
         return None if first else []
+    types_wanted = tuple(control_types) if control_types else ((control_type,) if control_type else ())
     try:
-        iua = auto._AutomationClient.instance().IUIAutomation
+        iua = _uia._AutomationClient.instance().IUIAutomation
         conds = []
-        if control_type:
-            conds.append(iua.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, _ct(control_type)))
+        if len(types_wanted) == 1:
+            conds.append(iua.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, int(_ct(types_wanted[0]))))
+        elif len(types_wanted) > 1:
+            or_conds = [
+                iua.CreatePropertyCondition(auto.PropertyId.ControlTypeProperty, int(_ct(ct)))
+                for ct in types_wanted
+            ]
+            conds.append(iua.CreateOrConditionFromArray(or_conds))
         if class_name:
             conds.append(iua.CreatePropertyCondition(auto.PropertyId.ClassNameProperty, class_name))
-        cond = conds[0] if len(conds) == 1 else iua.CreateAndConditionFromArray(conds)
-        mk = getattr(auto, "CreateControlFromElement", None) or auto.Control.CreateControlFromElement
+        if not conds:
+            cond = iua.CreateTrueCondition()
+        elif len(conds) == 1:
+            cond = conds[0]
+        else:
+            cond = iua.CreateAndConditionFromArray(conds)
+        mk = auto.Control.CreateControlFromElement
         if first:
-            el = root.Element.FindFirst(auto.TreeScope.Descendants, cond)
+            el = root.Element.FindFirst(_TREE_SCOPE_DESCENDANTS, cond)
             return mk(el) if el else None
-        arr = root.Element.FindAll(auto.TreeScope.Descendants, cond)
+        arr = root.Element.FindAll(_TREE_SCOPE_DESCENDANTS, cond)
         return [mk(arr.GetElement(i)) for i in range(arr.Length)]
     except Exception:
         pass
     # Fallback: bounded walk
     found = []
+    wanted_set = set(types_wanted)
     try:
-        for ctrl, _ in auto.WalkControl(root, includeTop=False, maxDepth=30):
-            if control_type and ctrl.ControlTypeName != control_type:
+        for ctrl, _ in auto.WalkControl(root, includeTop=False, maxDepth=24):
+            if wanted_set and ctrl.ControlTypeName not in wanted_set:
                 continue
             if class_name and ctrl.ClassName != class_name:
                 continue
@@ -311,13 +525,44 @@ def prefer_visible(items: list[dict]) -> list[dict]:
 # ----------------------------------------------------------------------------
 # Brave: windows, tabs, URLs
 # ----------------------------------------------------------------------------
+def _hwnd_rect(hwnd: int) -> list[int] | None:
+    if not IS_WIN or not hwnd:
+        return None
+    try:
+        rc = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            if rc.right > rc.left and rc.bottom > rc.top:
+                return [int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)]
+    except Exception:
+        pass
+    return None
+
+
 def brave_windows() -> list:
-    """UIA controls for real Brave browser windows (they contain a Chromium omnibox)."""
+    """UIA controls for real Brave browser windows."""
     wins = []
+    titles = []
     if not HAS_UIA:
+        _tab_trace("BRAVE_WINDOWS", "UIA unavailable")
         return wins
+    has_brave_proc = False
+    try:
+        import psutil
+        has_brave_proc = any("brave" in (p.info.get("name") or "").lower() for p in psutil.process_iter(["name"]))
+    except Exception:
+        has_brave_proc = False
+
     for w in list_top_windows():
         if w["cls"] != "Chrome_WidgetWin_1":
+            continue
+        title = (w.get("title") or "").strip()
+        if not title or "aeroos" in title.lower():
+            continue
+        tlow = title.lower()
+        if tlow.startswith("devtools"):
+            continue
+        rect = _hwnd_rect(w["hwnd"])
+        if not rect or (rect[2] - rect[0]) < 120 or (rect[3] - rect[1]) < 80:
             continue
         pname = ""
         try:
@@ -325,14 +570,33 @@ def brave_windows() -> list:
             pname = psutil.Process(w["pid"]).name().lower()
         except Exception:
             pass
-        if not ("brave" in pname or "chrome" in pname or "brave" in w["title"].lower()):
+        if pname:
+            if pname in ("brave.exe", "brave"):
+                is_browser = True
+            elif "chrome" in pname and not has_brave_proc:
+                is_browser = True
+            else:
+                is_browser = False
+        else:
+            is_browser = (tlow == "brave" or tlow.endswith("- brave"))
+        if not is_browser:
             continue
         try:
             c = auto.ControlFromHandle(w["hwnd"])
-            if c and omnibox(c) is not None:
+            if c is None:
+                continue
+            has_ob = omnibox(c) is not None
+            has_doc = True if has_ob else (page_document(c) is not None)
+            if pname:
+                if has_ob or has_doc:
+                    wins.append(c)
+                    titles.append(title[:50])
+            elif has_ob:
                 wins.append(c)
+                titles.append(title[:50])
         except Exception:
             continue
+    _tab_trace("BRAVE_WINDOWS", f"count={len(wins)} titles={titles}")
     return wins
 
 
@@ -380,13 +644,47 @@ def select_tab(tab) -> bool:
 
 
 SITES = {
-    "spotify": {"host": "spotify.com", "hints": ("spotify", "\u2022", "audio playing", "web player"),
+    "spotify": {"host": "spotify.com", "hints": ("spotify", "web player"),
                 "home": "https://open.spotify.com"},
-    "youtube": {"host": "youtube.com", "hints": ("youtube", "audio playing"),
+    "youtube": {"host": "youtube.com", "hints": ("youtube",),
                 "home": "https://www.youtube.com"},
-    "google":  {"host": "google.com", "hints": ("google", "search"),
+    "google":  {"host": "google.com", "hints": ("google",),
                 "home": "https://www.google.com"},
+    "gemini":  {"host": "gemini.google.com", "hints": ("gemini", "google gemini"),
+                "home": "https://gemini.google.com/app"},
 }
+
+
+def _url_matches_host(raw_url: str, host: str) -> bool:
+    u = (raw_url or "").strip()
+    if not u:
+        return False
+    try:
+        hn = (urllib.parse.urlparse(normalize_url(u)).hostname or "").lower().rstrip(".")
+    except Exception:
+        return False
+    target = host.lower().rstrip(".")
+    return hn == target or hn.endswith("." + target)
+
+
+def _window_matches_site(w, host: str, hints: tuple[str, ...]) -> tuple[bool, str, str]:
+    u = omnibox_url(w).lower()
+    t = _page_title(w).lower()
+    wt = ctrl_name(w).lower()
+    if u:
+        return _url_matches_host(u, host), u, (t or wt)
+    other_hosts = [cfg["host"] for cfg in SITES.values() if cfg["host"] != host]
+    other_hints = [h for cfg in SITES.values() if cfg["host"] != host for h in cfg.get("hints", ())]
+    if any(oh in wt or oh in t for oh in other_hosts):
+        return False, u, (t or wt)
+    if any(wt == oh or wt.endswith(f"{oh} - brave") for oh in other_hints):
+        return False, u, (t or wt)
+    matched = (
+        host in t
+        or host in wt
+        or any(wt == h or wt.endswith(f"{h} - brave") or f"- {h}" in wt or h in t for h in hints)
+    )
+    return matched, u, (t or wt)
 
 
 def locate_site_window(site: str):
@@ -402,36 +700,45 @@ def locate_site_window(site: str):
     host = cfg["host"]
     hints = cfg.get("hints", ())
     wins = brave_windows()
+    _tab_trace("LOCATE_SITE_START", f"site={site} wins={len(wins)}")
     for w in wins:
-        u = omnibox_url(w).lower()
-        t = _page_title(w).lower()
-        if host in u or any(h in t for h in hints):
+        matched, u, t = _window_matches_site(w, host, hints)
+        if matched:
+            _tab_trace("LOCATE_SITE_ACTIVE_HIT", f"site={site} url={u!r} title={t[:48]!r}")
             return w
     for w in wins:
         tabs = tab_items(w)
+        tab_names = [ctrl_name(tb)[:36] for tb in tabs[:12]]
+        _tab_trace("LOCATE_SITE_PROBE_TABS", f"site={site} tab_count={len(tabs)} tabs={tab_names}")
         original = next((t for t in tabs if tab_selected(t)), None)
         for t in tabs:
             nm = ctrl_name(t).lower()
             if not any(h in nm for h in hints) or tab_selected(t):
                 continue
             if select_tab(t):
-                matched = wait_for(lambda: host in omnibox_url(w).lower() or any(h in _page_title(w).lower() for h in hints), 1.2, 0.1)
+                matched = wait_for(lambda: _window_matches_site(w, host, hints)[0], 1.2, 0.1)
+                _tab_trace("LOCATE_SITE_PROBE_TAB", f"site={site} tab={nm[:40]!r} matched={bool(matched)} url={omnibox_url(w)!r}")
                 if matched:
                     return w
         if original is not None:
-            select_tab(original)  # probing found nothing here: put the user's tab back
+            restored = select_tab(original)
+            _tab_trace("LOCATE_SITE_RESTORE_TAB", f"site={site} orig={ctrl_name(original)[:36]!r} ok={restored}")
+    _tab_trace("LOCATE_SITE_MISS", f"site={site}")
     return None
 
 
 def navigate_verified_tab(win, url: str) -> bool:
     ob = omnibox(win)
     if ob is None:
+        _tab_trace("NAVIGATE_TAB", f"url={url} ok=False reason=no_omnibox")
         return False
     try:
         ob.GetValuePattern().SetValue(url)
         ob.SendKeys("{Enter}", waitTime=0.05)
+        _tab_trace("NAVIGATE_TAB", f"url={url} ok=True")
         return True
-    except Exception:
+    except Exception as e:
+        _tab_trace("NAVIGATE_TAB", f"url={url} ok=False err={e}")
         return False
 
 
@@ -445,11 +752,33 @@ def prepare_site(site: str, url: str, navigate: bool):
         except Exception:
             pass
         if navigate and url:
-            navigate_verified_tab(win, url)
-        return win, "existing"
-    launch_brave_new_tab(url or cfg["home"])
-    win = wait_for(lambda: next((w for w in brave_windows() if cfg["host"] in omnibox_url(w).lower() or any(h in _page_title(w).lower() for h in cfg.get("hints", ()))), None),
-                   12, 0.25)
+            nav_ok = navigate_verified_tab(win, url)
+            if not nav_ok:
+                _tab_trace("PREPARE_SITE_NAV_FALLBACK", f"site={site} url={url}")
+            else:
+                _tab_trace("PREPARE_SITE", f"site={site} how=existing navigate={navigate} url={url}")
+                return win, "existing"
+        else:
+            _tab_trace("PREPARE_SITE", f"site={site} how=existing navigate={navigate} url={url}")
+            return win, "existing"
+
+    target_url = url or cfg["home"]
+    try:
+        launch_res = launch_brave_new_tab(target_url)
+        launch_ok = (launch_res is not False)
+    except Exception as e:
+        _tab_trace("PREPARE_SITE_LAUNCH_EXC", f"site={site} url={target_url} err={e}")
+        return None, "failed"
+    if not launch_ok:
+        _tab_trace("PREPARE_SITE_LAUNCH_FAIL", f"site={site} url={target_url}")
+        return None, "failed"
+
+    win = wait_for(
+        lambda: next((w for w in brave_windows() if _window_matches_site(w, cfg["host"], cfg.get("hints", ()))[0]), None),
+        5.5,
+        0.25,
+    )
+    _tab_trace("PREPARE_SITE", f"site={site} how=new url={target_url} win_found={win is not None}")
     return win, "new"
 
 
@@ -475,6 +804,7 @@ def _page_title(win) -> str:
 
 def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "", title: str = "") -> str:
     act = (action or "").lower().strip()
+    _tab_trace("SPOTIFY_CMD", f"action={act} query={song_query!r} ordinal={ordinal!r} title={title!r}")
     if act in ("pause", "resume", "toggle"):
         press("playpause")
         return "Toggled playback, sir."
@@ -484,37 +814,66 @@ def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "", t
     if act == "previous":
         press("prev")
         return "Previous track, sir."
-    if not HAS_UIA:
-        return "Windows UI Automation isn't available, sir."
 
     if act == "open" and not song_query:
-        win, _ = prepare_site("spotify", SITES["spotify"]["home"], navigate=False)
-        return "Spotify is open, sir." if win else "I couldn't open Spotify in Brave, sir."
+        win, how = prepare_site("spotify", SITES["spotify"]["home"], navigate=False)
+        if win is not None:
+            _tab_trace("SPOTIFY_OPEN_OK", f"how={how}")
+            return "Spotify is open, sir."
+        if how == "new":
+            _tab_trace("SPOTIFY_OPEN_NEW_TAB", "waiting_for_dom")
+            return "Opened Spotify in browser, sir."
+        try:
+            os.startfile("spotify:")
+            _tab_trace("SPOTIFY_FALLBACK_DESKTOP", "uri=spotify:")
+            return "Opened Spotify desktop, sir."
+        except Exception:
+            webbrowser.open(SITES["spotify"]["home"])
+            _tab_trace("SPOTIFY_FALLBACK_WEBBROWSER", f"url={SITES['spotify']['home']}")
+            return "Opened Spotify in browser, sir."
 
     searching = bool(song_query) and act != "play_visible_option"
     url = f"https://open.spotify.com/search/{urllib.parse.quote(song_query.strip())}/tracks" if searching else ""
     win, how = prepare_site("spotify", url or SITES["spotify"]["home"], navigate=searching)
     if win is None:
-        return "I couldn't reach Spotify in Brave, sir."
+        if how == "new":
+            _tab_trace("SPOTIFY_SEARCH_NEW_TAB", f"query={song_query!r}")
+            return f"Opened Spotify for '{song_query}', sir." if song_query else "Opened Spotify in browser, sir."
+        try:
+            encoded = urllib.parse.quote(song_query.strip())
+            os.startfile(f"spotify:search:{encoded}")
+            _tab_trace("SPOTIFY_FALLBACK_DESKTOP", f"query={song_query!r}")
+            return f"Opened Spotify desktop search for {song_query}, sir."
+        except Exception:
+            webbrowser.open(url or SITES["spotify"]["home"])
+            _tab_trace("SPOTIFY_FALLBACK_WEBBROWSER", f"url={url or SITES['spotify']['home']}")
+            return f"Opened Spotify for '{song_query}', sir."
 
     if searching:
-        wait_for(lambda: "/search/" in omnibox_url(win).lower(), 6, 0.2)
-    cands = wait_for(lambda: spotify_candidates(win), 10, 0.4)
+        wait_for(lambda: "/search/" in omnibox_url(win).lower(), 4.5, 0.2)
+    cands = wait_for(lambda: spotify_candidates(win), 5.5, 0.3)
     if not cands:
-        return "Spotify didn't show any playable tracks. You may need to log in, sir."
+        _tab_trace("SPOTIFY_NO_CANDIDATES", f"how={how} query={song_query!r}")
+        if song_query:
+            return f"Opened Spotify for '{song_query}', sir, though no playable tracks appeared yet."
+        return "Spotify is open, sir, though I couldn't find playable tracks on the page."
 
     target = pick_candidate(cands, ordinal, title)
     if target is None:
+        _tab_trace("SPOTIFY_MISS_MATCH", f"title={title!r} ordinal={ordinal!r}")
         return f"I couldn't find '{title}' among the visible Spotify results, sir."
 
     before = _page_title(win)
     how_click = uia_activate(target["ctrl"])
     expected = spotify_play_label(target["name"])
     ok = wait_for(lambda: (lambda t: t != before and (expected.lower() in t.lower() or "\u2022" in t))(_page_title(win)),
-                  3.5, 0.2)
-    if ok or how_click:
+                  2.5, 0.2)
+    _tab_trace("SPOTIFY_PLAY_OUTCOME", f"expected={expected!r} confirmed={bool(ok)} click={how_click!r}")
+    if ok:
         return f"Playing {expected} on Spotify, sir."
-    return f"I couldn't activate {expected} on Spotify, sir."
+    if how_click:
+        return f"Selected {expected} on Spotify, sir."
+    return f"I found {expected} on Spotify, sir, though I couldn't confirm playback started."
 
 
 # ----------------------------------------------------------------------------
@@ -544,50 +903,89 @@ def youtube_candidates(win) -> list[dict]:
 
 def execute_youtube_tool(action: str, search_query: str = "", ordinal: str = "", title: str = "") -> str:
     act = (action or "").lower().strip()
-    if not HAS_UIA:
-        return "Windows UI Automation isn't available, sir."
     home = SITES["youtube"]["home"]
+    _tab_trace("YOUTUBE_CMD", f"action={act} query={search_query!r} ordinal={ordinal!r} title={title!r}")
 
     if act == "open" and not search_query:
-        win, _ = prepare_site("youtube", home, navigate=False)
-        return "YouTube is open, sir." if win else "I couldn't open YouTube in Brave, sir."
+        win, how = prepare_site("youtube", home, navigate=False)
+        if win is not None:
+            return "YouTube is open, sir."
+        if how == "new":
+            return "Opened YouTube, sir."
+        webbrowser.open(home)
+        _tab_trace("YOUTUBE_FALLBACK_WEBBROWSER", f"url={home}")
+        return "Opened YouTube in browser, sir."
 
     searching = bool(search_query)
     url = f"{home}/results?search_query={urllib.parse.quote(search_query.strip())}" if searching else ""
     win, how = prepare_site("youtube", url or home, navigate=searching)
     if win is None:
-        return "I couldn't reach YouTube in Brave, sir."
+        if how != "new":
+            webbrowser.open(url or home)
+            _tab_trace("YOUTUBE_FALLBACK_WEBBROWSER", f"url={url or home}")
+        return f"Opened YouTube search for {search_query}, sir." if searching else "Opened YouTube, sir."
 
     if searching:
-        wait_for(lambda: "search_query=" in omnibox_url(win).lower(), 8, 0.2)
+        wait_for(lambda: "search_query=" in omnibox_url(win).lower(), 4.5, 0.2)
         if act == "search":
+            _tab_trace("YOUTUBE_SEARCH_DONE", f"url={omnibox_url(win)}")
             return f"Searched YouTube for {search_query}, sir."
 
-    cands = wait_for(lambda: youtube_candidates(win), 10, 0.4)
+    cands = wait_for(lambda: youtube_candidates(win), 5.5, 0.3)
     if not cands:
-        return "I couldn't find any videos on the YouTube page, sir."
+        _tab_trace("YOUTUBE_NO_CANDIDATES", f"how={how} query={search_query!r}")
+        return f"Opened YouTube search for {search_query}, sir." if searching else "YouTube is open, sir."
     target = pick_candidate(cands, ordinal, title)
     if target is None:
         return f"I couldn't find a video matching '{title}', sir."
 
     how_click = uia_activate(target["ctrl"])
     vid = target.get("vid", "")
-    ok = wait_for(lambda: "/watch" in omnibox_url(win).lower() and (not vid or vid in omnibox_url(win)), 5, 0.2)
+    ok = wait_for(lambda: "/watch" in omnibox_url(win).lower() and (not vid or vid in omnibox_url(win)), 3.0, 0.2)
     short = re.sub(r"\s+\d[\d.,]*\s*(K|M|B)?\s*views.*$", "", target["name"])[:60]
-    if ok or how_click:
+    _tab_trace("YOUTUBE_PLAY_OUTCOME", f"title={short!r} vid={vid!r} confirmed={bool(ok)} click={how_click!r}")
+    if ok:
         return f"Playing {short} on YouTube, sir."
-    return f"I couldn't open {short} on YouTube, sir."
+    if how_click:
+        return f"Clicked {short} on YouTube, sir, though playback is still loading."
+    return f"I located {short} on YouTube, sir, though I couldn't open it."
 
 
 # ----------------------------------------------------------------------------
 # Generic click / scroll on the active window
 # ----------------------------------------------------------------------------
+_SHELL_CLASSES = {"Shell_TrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"}
+
+
+def _window_meta(hwnd: int) -> dict | None:
+    if not IS_WIN or not hwnd or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd) or is_hwnd_cloaked(hwnd):
+        return None
+    n = user32.GetWindowTextLengthW(hwnd)
+    if n <= 0:
+        return None
+    buf = ctypes.create_unicode_buffer(n + 1)
+    user32.GetWindowTextW(hwnd, buf, n + 1)
+    cls = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, cls, 256)
+    if not buf.value or "aeroos" in buf.value.lower() or cls.value in _SHELL_CLASSES:
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return {"hwnd": hwnd, "title": buf.value, "cls": cls.value, "pid": pid.value, "cloaked": False}
+
+
 def get_target_window():
-    """Topmost visible window that is not Aero itself."""
+    """Active visible non-cloaked foreground/topmost window that is not Aero itself."""
+    if IS_WIN:
+        fg = _window_meta(user32.GetForegroundWindow())
+        if fg is not None:
+            return fg
     for w in list_top_windows():
+        if w.get("cloaked") or (IS_WIN and user32.IsIconic(w["hwnd"])):
+            continue
         if not w["title"] or "aeroos" in w["title"].lower():
             continue
-        if w["cls"] in ("Shell_TrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow"):
+        if w["cls"] in _SHELL_CLASSES:
             continue
         return w
     return None
@@ -595,6 +993,7 @@ def get_target_window():
 
 _CLICKABLE = ("ButtonControl", "HyperlinkControl", "ListItemControl", "MenuItemControl",
               "TabItemControl", "CheckBoxControl", "RadioButtonControl", "TreeItemControl", "DataItemControl")
+_INTERACTIVE_TYPES = _CLICKABLE + ("EditControl", "ComboBoxControl", "SliderControl")
 
 
 def execute_ui_click_tool(target_text: str = "", ordinal: str = "", action: str = "click") -> str:
@@ -606,20 +1005,491 @@ def execute_ui_click_tool(target_text: str = "", ordinal: str = "", action: str 
         press("pgdn" if action == "scroll_down" else "pgup")
         return "Scrolled down, sir." if action == "scroll_down" else "Scrolled up, sir."
 
-    root = auto.ControlFromHandle(tw["hwnd"])
-    scope = (page_document(root) if tw["cls"] == "Chrome_WidgetWin_1" else None) or root
-    cands = []
-    for ct in _CLICKABLE:
-        for c in uia_find(scope, control_type=ct):
+    q = (target_text or "").strip()
+    ord_s = (ordinal or "").strip()
+    if not q and not ord_s:
+        return "Tell me which on-screen item to click, sir."
+
+    root = _uia_ctrl_from_handle(tw["hwnd"])
+    if root is None:
+        return "I couldn't inspect the active window right now, sir."
+
+    if not q and ord_s:
+        title_low = (tw.get("title") or "").lower()
+        url_low = omnibox_url(root).lower() if tw.get("cls") == "Chrome_WidgetWin_1" else ""
+        if "youtube" in title_low or _url_matches_host(url_low, "youtube.com"):
+            cands = youtube_candidates(root)
+        elif "spotify" in title_low or _url_matches_host(url_low, "spotify.com"):
+            cands = spotify_candidates(root)
+        else:
+            _, elems = collect_ui_elements(max_items=120)
+            clickable_set = set(_CLICKABLE)
+            cands = [e for e in elems if e.get("type") in clickable_set] or elems
+        if not cands:
+            return "I couldn't find clickable items in the active window, sir."
+        chosen = pick_candidate(cands, ord_s)
+        if chosen is None:
+            return "I couldn't match that ordinal item on screen, sir."
+    else:
+        scope = (page_document(root) if tw["cls"] == "Chrome_WidgetWin_1" else None) or root
+        cands = []
+        for c in uia_find(scope, control_types=_CLICKABLE):
             nm = ctrl_name(c)
-            if nm and (title_score(target_text, nm) >= 0.6 or target_text.lower() in nm.lower()):
-                cands.append({"name": nm, "ctrl": c, "offscreen": ctrl_offscreen(c)})
-    if not cands:
-        return f"I couldn't find '{target_text}' in the active window, sir."
-    chosen = pick_candidate(prefer_visible(cands), ordinal)
+            if not nm:
+                continue
+            sc = title_score(q, nm)
+            if sc >= 0.6 or q.lower() in nm.lower():
+                cands.append({"name": nm, "ctrl": c, "offscreen": ctrl_offscreen(c), "score": sc})
+        if not cands:
+            return f"I couldn't find '{q}' in the active window, sir."
+        vis = prefer_visible(cands)
+        if ord_s:
+            chosen = pick_candidate(vis, ord_s)
+        else:
+            chosen = max(vis, key=lambda c: (c["score"], -len(c["name"])))
+        if chosen is None:
+            return f"I couldn't find '{q}' in the active window, sir."
+    try:
+        rect = chosen.get("rect") or ctrl_rect(chosen["ctrl"])
+        if rect:
+            import overlay
+            overlay.show_guidance(rect, title=f"Clicking {chosen['name'][:45]}", subtitle=tw["title"][:40], step="ACTING", timeout=2.5)
+    except Exception:
+        pass
     focus_hwnd(tw["hwnd"])
     uia_activate(chosen["ctrl"])
     return f"Clicked {chosen['name'][:40]}, sir."
+
+
+# ----------------------------------------------------------------------------
+# Window tiling, clipboard, Antigravity & Gemini Neon bridges
+# ----------------------------------------------------------------------------
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def _monitor_work_area(hwnd: int = 0) -> tuple[int, int, int, int]:
+    """Return monitor work area (wx, wy, ww, wh) for the target window's monitor via GetMonitorInfoW."""
+    if not IS_WIN:
+        return (0, 0, 1920, 1080)
+    try:
+        hmon = user32.MonitorFromWindow(hwnd, 2) if hwnd else user32.MonitorFromPoint(wintypes.POINT(0, 0), 1)
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(_MONITORINFO)
+        if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            wx = int(mi.rcWork.left)
+            wy = int(mi.rcWork.top)
+            ww = int(mi.rcWork.right - mi.rcWork.left)
+            wh = int(mi.rcWork.bottom - mi.rcWork.top)
+            if ww > 0 and wh > 0:
+                return (wx, wy, ww, wh)
+    except Exception:
+        pass
+    w_px = int(user32.GetSystemMetrics(0)) or 1920
+    h_px = int(user32.GetSystemMetrics(1)) or 1080
+    return (0, 0, w_px, h_px)
+
+
+def _primary_work_area() -> tuple[int, int, int, int]:
+    return _monitor_work_area(0)
+
+
+def _compute_window_rects(
+    wx: int, wy: int, ww: int, wh: int, layout: str, count: int
+) -> list[tuple[int, int, int, int]]:
+    """Compute clean integer desktop coordinates from work-area dimensions."""
+    if count <= 0:
+        return []
+    lay = (layout or "split").strip().lower()
+    half_w = ww // 2
+    rem_w = ww - half_w
+    half_h = wh // 2
+    rem_h = wh - half_h
+
+    if lay == "cascade":
+        cw = (ww * 3) // 4
+        ch = (wh * 3) // 4
+        step = 32
+        return [(wx + i * step, wy + i * step, cw, ch) for i in range(min(count, 6))]
+
+    if count == 1:
+        return [(wx, wy, ww, wh)]
+
+    if lay in ("split", "left_right"):
+        if count == 2:
+            return [(wx, wy, half_w, wh), (wx + half_w, wy, rem_w, wh)]
+        # Split layout with 3+ windows: top 2 side-by-side, extras stacked/offset gently on right/bottom
+        cols = min(count, 3) if count <= 3 else 2
+        if count == 3:
+            w_col = ww // 3
+            w_last = ww - (w_col * 2)
+            return [(wx, wy, w_col, wh), (wx + w_col, wy, w_col, wh), (wx + w_col * 2, wy, w_last, wh)]
+        return [
+            (wx, wy, half_w, half_h),
+            (wx + half_w, wy, rem_w, half_h),
+            (wx, wy + half_h, half_w, rem_h),
+            (wx + half_w, wy + half_h, rem_w, rem_h),
+        ][:min(count, 4)]
+
+    if lay in ("three_pane", "grid") or (lay == "tile" and count == 3):
+        if count == 2:
+            return [(wx, wy, half_w, wh), (wx + half_w, wy, rem_w, wh)]
+        return [
+            (wx, wy, half_w, wh),
+            (wx + half_w, wy, rem_w, half_h),
+            (wx + half_w, wy + half_h, rem_w, rem_h),
+        ]
+
+    if lay == "tile":
+        if count == 2:
+            return [(wx, wy, half_w, wh), (wx + half_w, wy, rem_w, wh)]
+        if count <= 4:
+            return [
+                (wx, wy, half_w, half_h),
+                (wx + half_w, wy, rem_w, half_h),
+                (wx, wy + half_h, half_w, rem_h),
+                (wx + half_w, wy + half_h, rem_w, rem_h),
+            ][:count]
+        n = min(count, 9)
+        cols = math.ceil(math.sqrt(n))
+        rows = math.ceil(n / cols)
+        cell_w = ww // cols
+        cell_h = wh // rows
+        out_rects = []
+        for idx in range(n):
+            r, c = divmod(idx, cols)
+            cw = cell_w if c < cols - 1 else (ww - cell_w * (cols - 1))
+            ch = cell_h if r < rows - 1 else (wh - cell_h * (rows - 1))
+            out_rects.append((wx + c * cell_w, wy + r * cell_h, cw, ch))
+        return out_rects
+
+    return [(wx, wy, half_w, wh), (wx + half_w, wy, rem_w, wh)]
+
+
+def _dwm_frame_insets(hwnd: int) -> tuple[int, int, int, int]:
+    """Return Win11 invisible shadow border insets (left, top, right, bottom) clamped safely."""
+    if not IS_WIN or not hwnd:
+        return (0, 0, 0, 0)
+    try:
+        wr = wintypes.RECT()
+        er = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(wr)):
+            return (0, 0, 0, 0)
+        res = ctypes.windll.dwmapi.DwmGetWindowAttribute(hwnd, 9, ctypes.byref(er), ctypes.sizeof(er))
+        if res != 0:
+            return (0, 0, 0, 0)
+        return (
+            max(0, min(20, int(er.left - wr.left))),
+            max(0, min(20, int(er.top - wr.top))),
+            max(0, min(20, int(wr.right - er.right))),
+            max(0, min(20, int(wr.bottom - er.bottom))),
+        )
+    except Exception:
+        return (0, 0, 0, 0)
+
+
+def _place_window(hwnd: int, x: int, y: int, w: int, h: int) -> None:
+    if not IS_WIN or not hwnd:
+        return
+    try:
+        if user32.IsZoomed(hwnd) or user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            time.sleep(0.04)
+        dl, dt, dr, db = _dwm_frame_insets(hwnd)
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            int(x) - dl,
+            int(y) - dt,
+            max(200, int(w) + dl + dr),
+            max(160, int(h) + dt + db),
+            0x0004 | 0x0010,
+        )
+    except Exception:
+        pass
+
+
+def arrange_windows(layout: str = "split") -> str:
+    """Arrange visible non-Aero desktop windows cleanly in split, three_pane/grid, tile, cascade, or minimize_others."""
+    lay = (layout or "split").strip().lower().replace("-", "_").replace(" ", "_")
+    wins = _tileable_windows()
+    if not wins:
+        return "I couldn't find any open windows to arrange, sir."
+
+    if lay == "minimize_others":
+        focus_hwnd(wins[0]["hwnd"])
+        minimized = 0
+        for w in wins[1:]:
+            try:
+                user32.ShowWindow(w["hwnd"], 6)  # SW_MINIMIZE
+                minimized += 1
+            except Exception:
+                pass
+        return f"Focused {wins[0]['title'][:32]} and minimized {minimized} other window(s), sir."
+
+    wx, wy, ww, wh = _monitor_work_area(wins[0]["hwnd"])
+    rects = _compute_window_rects(wx, wy, ww, wh, lay, len(wins))
+    if not rects:
+        return "No window positions computed, sir."
+    for w, (x, y, rw, rh) in zip(wins, rects):
+        _place_window(w["hwnd"], x, y, rw, rh)
+    label = lay.replace("_", " ")
+    return f"Arranged {len(rects)} windows in {label} layout, sir."
+
+
+def set_clipboard_text(text: str) -> bool:
+    """Copy Unicode text to the Windows clipboard safely (freeing HGLOBAL on error)."""
+    if not IS_WIN:
+        return False
+    txt = str(text or "")
+    try:
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+        k32.GlobalFree.argtypes = [ctypes.c_void_p]
+        k32.GlobalFree.restype = ctypes.c_void_p
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.restype = wintypes.BOOL
+        u32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        u32.SetClipboardData.restype = ctypes.c_void_p
+        u32.CloseClipboard.restype = wintypes.BOOL
+
+        data = (txt + "\0").encode("utf-16-le")
+        hmem = k32.GlobalAlloc(0x0042, len(data))
+        if hmem:
+            owned_by_os = False
+            try:
+                ptr = k32.GlobalLock(hmem)
+                if ptr:
+                    try:
+                        ctypes.memmove(ptr, data, len(data))
+                    finally:
+                        k32.GlobalUnlock(hmem)
+                    if u32.OpenClipboard(None):
+                        try:
+                            u32.EmptyClipboard()
+                            if u32.SetClipboardData(13, hmem):
+                                owned_by_os = True
+                                return True
+                        finally:
+                            u32.CloseClipboard()
+            finally:
+                if not owned_by_os:
+                    k32.GlobalFree(hmem)
+    except Exception:
+        pass
+    try:
+        if os.path.exists(POWERSHELL_EXE):
+            res = subprocess.run(
+                [POWERSHELL_EXE, "-NoProfile", "-Command", "$t = [Console]::In.ReadToEnd(); Set-Clipboard -Value $t"],
+                input=txt,
+                text=True,
+                capture_output=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return res.returncode == 0
+    except Exception:
+        pass
+    return False
+
+
+def _read_recent_aero_errors(max_lines: int = 12) -> list[str]:
+    if not os.path.exists(COMMS_LOG_FILE):
+        return []
+    markers = ("[TOOL_ERROR]", "[AERO_ERR]", "[STT_WARN]", "[VISION_WARN]", "[GROQ_ERR]", "[LAUNCH_TAB_ERR]", "[LAUNCH_TAB_FAIL]")
+    try:
+        with open(COMMS_LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
+            tail = f.readlines()[-250:]
+        hits = [ln.strip() for ln in tail if any(m in ln for m in markers)]
+        return hits[-max_lines:]
+    except Exception:
+        return []
+
+
+def _send_vscode_ws(msg_payload: dict, timeout: float = 1.6) -> dict | None:
+    try:
+        import asyncio
+        import concurrent.futures
+        import websockets
+
+        async def _run():
+            for port in (8766, 8765):
+                try:
+                    async with websockets.connect(f"ws://localhost:{port}", open_timeout=0.7) as ws:
+                        await ws.send(json.dumps(msg_payload))
+                        raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                        return json.loads(raw)
+                except Exception:
+                    continue
+            return None
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(lambda: asyncio.run(_run())).result(timeout=4.0)
+        return asyncio.run(_run())
+    except Exception:
+        return None
+
+
+def _resolve_agy_exe() -> str:
+    if os.path.exists(AGY_EXE):
+        return AGY_EXE
+    return shutil.which("agy") or ""
+
+
+def _find_vscode_ide_windows() -> list[dict]:
+    """Find real VS Code / Antigravity IDE windows (never Brave tabs)."""
+    matches = []
+    for w in list_top_windows():
+        if w["cls"] != "Chrome_WidgetWin_1":
+            continue
+        title = (w.get("title") or "").strip()
+        if not title or "aeroos" in title.lower():
+            continue
+        pname = ""
+        try:
+            import psutil
+            pname = psutil.Process(w["pid"]).name().lower()
+        except Exception:
+            pass
+        if pname:
+            if pname in ("brave.exe", "brave", "chrome.exe", "msedge.exe"):
+                continue
+            is_ide = pname in ("code.exe", "code", "antigravity.exe", "antigravity", "cursor.exe")
+        else:
+            is_ide = title.endswith((" - Visual Studio Code", " - Antigravity", " - Cursor"))
+        if is_ide:
+            matches.append(w)
+    return sorted(matches, key=lambda w: 1 if w.get("cloaked") else 0)
+
+
+def execute_antigravity_tool(prompt: str = "", self_heal: bool = False) -> str:
+    """Route coding/self-heal requests strictly to Antigravity in VS Code or headless agy.exe (never Copilot)."""
+    clean_prompt = (prompt or "").strip()
+    low = clean_prompt.lower()
+    wants_heal = bool(self_heal) or any(
+        k in low for k in ("self_heal", "self-heal", "heal", "fix", "debug", "error", "crash", "diagnose", "log")
+    )
+    is_review = any(k in low for k in ("review", "audit", "inspect file", "check code"))
+
+    if wants_heal:
+        errs = _read_recent_aero_errors()
+        if errs:
+            err_block = "\n".join(errs)
+            full_prompt = (
+                f"{clean_prompt or 'Diagnose and fix recent Aero OS runtime errors.'}\n\n"
+                f"Recent diagnostics from aero_comms_history.log:\n{err_block}"
+            )
+        else:
+            full_prompt = clean_prompt or "Inspect Aero workspace health and fix any failing checks."
+    else:
+        full_prompt = clean_prompt or "Focus Antigravity assistant."
+
+    _log_comms_line("ANTIGRAVITY", f"self_heal={wants_heal} review={is_review} prompt={full_prompt[:180]}")
+    set_clipboard_text(full_prompt)
+
+    force_cli = any(k in low for k in ("headless", "cli", "agy.exe", "background repair"))
+    if not force_cli:
+        resp = _send_vscode_ws({"action": "trigger_antigravity", "payload": full_prompt, "review": is_review})
+        if resp and resp.get("status") == "success":
+            vs_wins = _find_vscode_ide_windows()
+            if vs_wins:
+                focus_hwnd(vs_wins[0]["hwnd"])
+            return "Opened Antigravity in VS Code with your prompt ready on the clipboard, sir."
+        if resp and resp.get("status") == "error" and "unknown action" in str(resp.get("error", "")).lower():
+            # Older in-memory aero-bridge: invoke exact Antigravity command IDs directly (never trigger_chat / Copilot)
+            if is_review:
+                _send_vscode_ws({"action": "antigravity.addFileToChat", "args": []})
+            focus_resp = _send_vscode_ws({"action": "antigravity.panel.focus", "args": []})
+            _send_vscode_ws({"action": "antigravity.toggleChatFocus", "args": ["focus"]})
+            if focus_resp and focus_resp.get("status") == "success":
+                vs_wins = _find_vscode_ide_windows()
+                if vs_wins:
+                    focus_hwnd(vs_wins[0]["hwnd"])
+                return "Focused Antigravity in VS Code with your prompt ready on the clipboard, sir."
+
+    agy_bin = _resolve_agy_exe()
+    if agy_bin:
+        try:
+            args = [agy_bin]
+            if "continue" in low:
+                args.append("--continue")
+            args.extend(["-p", full_prompt, "--mode", "auto"])
+            proc = subprocess.Popen(args, cwd=BASE_DIR, creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
+            _log_comms_line("ANTIGRAVITY_CLI", f"pid={proc.pid} exe={agy_bin}")
+            return "Dispatched task to Antigravity headless agent, sir."
+        except Exception as e:
+            _log_comms_line("ANTIGRAVITY_ERR", str(e))
+
+    return "Antigravity bridge is offline, sir, though I copied the structured prompt to your clipboard."
+
+
+def execute_gemini_neon_tool(prompt: str = "") -> str:
+    """Open or focus Gemini in Brave, copy prompt, and only paste/submit if Gemini composer is verified active."""
+    clean_prompt = (prompt or "").strip()
+    _log_comms_line("GEMINI_NEON", f"prompt={clean_prompt[:180]}")
+    _tab_trace("GEMINI_NEON_OPEN", f"has_prompt={bool(clean_prompt)}")
+    win, how = prepare_site("gemini", SITES["gemini"]["home"], navigate=False)
+
+    focused = False
+    if win is not None:
+        try:
+            focused = focus_hwnd(win.NativeWindowHandle)
+        except Exception:
+            focused = False
+
+    if not clean_prompt:
+        return "Gemini is open in Brave, sir."
+
+    copied = set_clipboard_text(clean_prompt)
+    if not focused or win is None or not copied:
+        return "Gemini Neon is open in Brave and your prompt is on the clipboard — press Ctrl+V to paste it, sir."
+
+    try:
+        time.sleep(1.5 if how == "new" else 0.35)
+        live_url = omnibox_url(win)
+        if not _url_matches_host(live_url, SITES["gemini"]["host"]):
+            _tab_trace("GEMINI_NEON_URL_UNVERIFIED", f"url={live_url!r}")
+            return "Gemini Neon is open in Brave and your prompt is on the clipboard — press Ctrl+V to paste it, sir."
+
+        composer_ready = False
+        if HAS_UIA:
+            doc = page_document(win) or win
+            for ctrl in uia_find(doc, control_types=("EditControl", "DocumentControl")):
+                nm = ctrl_name(ctrl).lower()
+                if any(k in nm for k in ("prompt", "gemini", "ask", "message", "enter")):
+                    if uia_activate(ctrl):
+                        composer_ready = True
+                        time.sleep(0.1)
+                        break
+        if not composer_ready:
+            _tab_trace("GEMINI_NEON_NO_COMPOSER", f"url={live_url!r}")
+            return "Gemini Neon is open in Brave and your prompt is on the clipboard — press Ctrl+V to paste it, sir."
+
+        press("ctrl", "v")
+        time.sleep(0.15)
+        press("enter")
+        _tab_trace("GEMINI_NEON_SUBMITTED", f"url={live_url!r}")
+        return "Sent your prompt to Gemini in Brave, sir."
+    except Exception as e:
+        _tab_trace("GEMINI_NEON_ERR", str(e))
+        return "Gemini Neon is open in Brave and your prompt is on the clipboard — press Ctrl+V to paste it, sir."
 
 
 # ----------------------------------------------------------------------------
@@ -628,7 +1498,9 @@ def execute_ui_click_tool(target_text: str = "", ordinal: str = "", action: str 
 def execute_os_tool(action: str, target: str = "") -> str:
     act = (action or "").lower().strip()
     if act == "new_tab":
-        launch_brave_new_tab(target if target.startswith("http") else "https://www.google.com")
+        url = normalize_url(target) if (target or "").strip() else "https://www.google.com"
+        _tab_trace("OS_TAB_CMD", f"action=new_tab url={url}")
+        launch_brave_new_tab(url, dedup=False)
         return "Opened a new tab, sir."
     chords = {
         "close_tab": (("ctrl", "w"), "Closed the active tab, sir."),
@@ -638,6 +1510,8 @@ def execute_os_tool(action: str, target: str = "") -> str:
         "prev_desktop": (("win", "ctrl", "left"), "Previous desktop, sir."),
     }
     if act in chords:
+        if "tab" in act:
+            _tab_trace("OS_TAB_CMD", f"action={act}")
         press(*chords[act][0])
         return chords[act][1]
     if act == "switch_window":
@@ -655,13 +1529,20 @@ def execute_os_tool(action: str, target: str = "") -> str:
     if act == "volume_mute":
         press("mute")
         return "Toggled mute, sir."
+    if act in ("arrange_windows", "tile_windows", "split_windows", "arrange"):
+        lay = (target or "").strip() or ("tile" if "tile" in act else "split")
+        return arrange_windows(lay)
+    if act in ("three_pane", "grid", "cascade", "minimize_others"):
+        return arrange_windows(act)
     if "brightness" in act:
         m = re.search(r"(\d+)", str(target))
         val = max(0, min(100, int(m.group(1)))) if m else (80 if "up" in act else 30)
-        subprocess.run(["powershell", "-NoProfile", "-Command",
-                        f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{val})"],
-                       capture_output=True, creationflags=CREATE_NO_WINDOW)
-        return f"Brightness set to {val} percent, sir."
+        res = subprocess.run([POWERSHELL_EXE, "-NoProfile", "-Command",
+                              f"(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1,{val})"],
+                             capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+        if res.returncode == 0 and not res.stderr.strip():
+            return f"Brightness set to {val} percent, sir."
+        return "I couldn't adjust display brightness on this monitor, sir."
     return f"I don't know the OS action {act}, sir."
 
 
@@ -670,21 +1551,604 @@ _DANGEROUS = re.compile(r"\b(remove-item|rm|rmdir|del|erase|format|diskpart|stop
 
 
 def execute_subagent_tool(department: str, command: str) -> str:
-    dept = department.upper()
+    dept = (department or "").upper().strip()
     if dept == "SENTINEL":
         if _DANGEROUS.search(command):
             return "Sentinel refused: that command looks destructive. Run it yourself if you mean it, sir."
         try:
-            res = subprocess.run(["powershell", "-NoProfile", "-Command", command], capture_output=True,
+            res = subprocess.run([POWERSHELL_EXE, "-NoProfile", "-Command", command], capture_output=True,
                                  text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
             out = (res.stdout + "\n" + res.stderr).strip()[:300]
             return f"Sentinel finished: {out or 'success'}."
         except Exception as e:
             return f"Sentinel error: {e}"
-    if dept == "NOVA":
-        subprocess.Popen("code .", shell=True, creationflags=CREATE_NO_WINDOW)
-        return "Nova opened VS Code, sir."
+    if dept in ("NOVA", "ANTIGRAVITY"):
+        low = (command or "").lower()
+        self_heal = any(k in low for k in ("self_heal", "self-heal", "heal", "fix", "debug", "error", "crash", "diagnose"))
+        return execute_antigravity_tool(command, self_heal=self_heal)
+    if dept in ("GEMINI", "GEMINI_NEON"):
+        return execute_gemini_neon_tool(command)
     return f"{dept} finished the task, sir."
+
+
+# ----------------------------------------------------------------------------
+# Screen capture, UIA box lookup & click-through visual guidance
+# ----------------------------------------------------------------------------
+def ctrl_rect(c) -> list[int] | None:
+    """Return live UIA [left, top, right, bottom] integer bounds if non-empty."""
+    try:
+        r = c.BoundingRectangle
+        vals = [int(r.left), int(r.top), int(r.right), int(r.bottom)]
+        if vals[2] > vals[0] and vals[3] > vals[1]:
+            return vals
+    except Exception:
+        pass
+    return None
+
+
+def capture_screen_b64(max_width: int = 1280) -> tuple[str, int, int]:
+    """Capture primary monitor via mss and return (jpeg_base64, width, height)."""
+    import mss
+    from PIL import Image
+
+    with mss.mss() as sct:
+        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        raw = sct.grab(mon)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    orig_w, orig_h = img.size
+    if orig_w > max_width:
+        ratio = max_width / float(orig_w)
+        img = img.resize((max_width, max(1, int(orig_h * ratio))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return base64.b64encode(buf.getvalue()).decode("ascii"), orig_w, orig_h
+
+
+def collect_ui_elements(max_items: int = 75) -> tuple[dict | None, list[dict]]:
+    """Collect visible named UI elements + live BoundingRectangles in the topmost non-Aero window."""
+    tw = get_target_window()
+    if tw is None or not HAS_UIA:
+        return tw, []
+    root = _uia_ctrl_from_handle(tw["hwnd"])
+    if root is None:
+        return tw, []
+    scope = (page_document(root) if tw["cls"] == "Chrome_WidgetWin_1" else None) or root
+    out: list[dict] = []
+    seen_keys: set[tuple[str, tuple[int, ...]]] = set()
+    for c in uia_find(scope, control_types=_INTERACTIVE_TYPES):
+        if ctrl_offscreen(c):
+            continue
+        nm = ctrl_name(c)
+        if not nm:
+            continue
+        rect = ctrl_rect(c)
+        if not rect:
+            continue
+        key = (nm[:60], tuple(rect))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        ct = getattr(c, "ControlTypeName", "Control")
+        out.append({"name": nm[:80], "type": ct, "rect": rect, "ctrl": c, "offscreen": False})
+        if len(out) >= max_items:
+            break
+    return tw, out
+
+
+def summarize_ui_context(limit: int = 28) -> str:
+    """Short textual summary of active window + visible UI element labels for vision grounding."""
+    tw, elems = collect_ui_elements(max_items=limit)
+    if not tw:
+        return "No active desktop window."
+    labels = [e["name"] for e in elems[:limit]]
+    return f"Active window: {tw['title'][:70]}\nVisible controls: " + ", ".join(labels)
+
+
+def execute_screen_guide_tool(
+    target_text: str = "",
+    instruction: str = "",
+    step_label: str = "STEP 1",
+    ordinal: str = "",
+    action: str = "point",
+) -> str:
+    """Highlight and point at a live UIA element using the click-through guidance overlay."""
+    import overlay
+
+    act = (action or "point").lower().strip()
+    if act == "clear":
+        overlay.clear_guidance()
+        return "Cleared the on-screen guide, sir."
+
+    q = (target_text or "").strip()
+    if not q:
+        return "Tell me which element to point out on screen, sir."
+
+    tw, elems = collect_ui_elements(max_items=140)
+    if tw is None:
+        return "I couldn't find an active window to guide on, sir."
+    matches = []
+    for e in elems:
+        sc = title_score(q, e["name"])
+        if sc >= 0.55 or q.lower() in e["name"].lower():
+            matches.append({**e, "score": sc})
+    if not matches:
+        return f"I couldn't locate '{q}' in {tw['title'][:36]}, sir."
+    chosen = pick_candidate(matches, ordinal) if ordinal.strip() else max(matches, key=lambda m: (m["score"], -len(m["name"])))
+    title = instruction.strip() or f"Click {chosen['name'][:46]}"
+    shown = overlay.show_guidance(
+        chosen["rect"],
+        title=title,
+        subtitle=f"In {tw['title'][:40]}",
+        step=step_label or "POINTING",
+        timeout=8.0,
+    )
+    if not shown:
+        return f"Located {chosen['name'][:40]} in {tw['title'][:30]}, though the overlay could not display, sir."
+    return f"Highlighting {chosen['name'][:40]} on screen, sir."
+
+
+# ----------------------------------------------------------------------------
+# Unicode typing, Windows app launching, screenshots, lock screen
+# ----------------------------------------------------------------------------
+def type_text(text: str) -> bool:
+    """Send arbitrary Unicode text (including non-BMP chars) to the active window via Win32 SendInput."""
+    if not IS_WIN or not text:
+        return False
+    clean = text.replace("\r\n", "\n")
+    for ch in clean:
+        if ch == "\n":
+            press("enter")
+            continue
+        if ch == "\t":
+            press("tab")
+            continue
+        raw = ch.encode("utf-16-le")
+        events = []
+        for idx in range(0, len(raw), 2):
+            unit = int.from_bytes(raw[idx:idx + 2], "little")
+            events.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(0, unit, _KEYEVENTF_UNICODE, 0, OUR_TAG))))
+            events.append(_INPUT(type=_INPUT_KEYBOARD, u=_INPUT_UNION(ki=_KEYBDINPUT(0, unit, _KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP, 0, OUR_TAG))))
+        arr = (_INPUT * len(events))(*events)
+        user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+        time.sleep(0.012)
+    return True
+
+
+_APP_ALIASES = {
+    "notepad": "notepad.exe",
+    "notes": "notepad.exe",
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "paint": "mspaint.exe",
+    "explorer": "explorer.exe",
+    "file explorer": "explorer.exe",
+    "files": "explorer.exe",
+    "cmd": "cmd.exe",
+    "command prompt": "cmd.exe",
+    "terminal": "wt.exe",
+    "windows terminal": "wt.exe",
+    "powershell": POWERSHELL_EXE,
+    "task manager": "taskmgr.exe",
+    "settings": "ms-settings:",
+    "camera": "microsoft.windows.camera:",
+    "clock": "ms-clock:",
+    "calendar": "outlookcal:",
+    "mail": "mailto:",
+    "brave": get_brave_path(),
+    "chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "vscode": "code",
+    "vs code": "code",
+    "visual studio code": "code",
+    "spotify": "spotify:",
+    "discord": "discord:",
+    "snipping tool": "explorer.exe ms-screenclip:",
+    "control panel": "control.exe",
+}
+
+
+def discover_start_menu_apps() -> list[dict]:
+    """Scan Windows Start Menu folders for installed .lnk / .url shortcuts."""
+    roots = [
+        os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.expandvars(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs"),
+    ]
+    found: list[dict] = []
+    for root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for dirpath, _, filenames in os.walk(root):
+            for fn in filenames:
+                if fn.lower().endswith((".lnk", ".url", ".appref-ms")):
+                    stem = os.path.splitext(fn)[0]
+                    if any(skip in stem.lower() for skip in ("uninstall", "readme", "release notes")):
+                        continue
+                    found.append({"name": stem, "path": os.path.join(dirpath, fn)})
+                    if len(found) >= 600:
+                        return found
+    return found
+
+
+def launch_app(app_name: str) -> str:
+    """Launch a Windows application by alias, Start Menu shortcut fuzzy match, or URI."""
+    q = (app_name or "").strip()
+    if not q:
+        return "Tell me which app to open, sir."
+    ql = q.lower()
+    if ql in _APP_ALIASES:
+        cmd = _APP_ALIASES[ql]
+        try:
+            if cmd.endswith(":"):
+                os.startfile(cmd)
+            elif os.path.exists(cmd):
+                subprocess.Popen([cmd], creationflags=CREATE_NO_WINDOW)
+            else:
+                parts = shlex.split(cmd, posix=False)
+                subprocess.Popen(parts, creationflags=CREATE_NO_WINDOW)
+            return f"Opened {q}, sir."
+        except Exception as e:
+            return f"I couldn't open {q}: {e}"
+
+    apps = discover_start_menu_apps()
+    if apps:
+        best = pick_candidate(apps, title=q)
+        if best:
+            try:
+                os.startfile(best["path"])
+                return f"Opened {best['name']}, sir."
+            except Exception as e:
+                return f"I couldn't open {best['name']}: {e}"
+
+    if not re.match(r"^[A-Za-z0-9 ._\-]+$", q):
+        return f"I couldn't safely resolve app '{q}', sir."
+    try:
+        subprocess.Popen(["cmd", "/c", "start", "", q], creationflags=CREATE_NO_WINDOW)
+        return f"Tried opening {q}, sir."
+    except Exception as e:
+        return f"I couldn't open {q}: {e}"
+
+
+def take_screenshot() -> str:
+    """Capture desktop screenshot into Pictures/Aero_Screenshots and return file path."""
+    import mss
+    from PIL import Image
+
+    pics = os.path.expandvars(r"%USERPROFILE%\Pictures")
+    base_dir = pics if os.path.isdir(pics) else os.getcwd()
+    out_dir = os.path.join(base_dir, "Aero_Screenshots")
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, f"aero_{time.strftime('%Y%m%d_%H%M%S')}.png")
+    with mss.mss() as sct:
+        mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        raw = sct.grab(mon)
+        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        img.save(path, format="PNG")
+    return path
+
+
+def lock_workstation() -> str:
+    """Lock the Windows workstation."""
+    if IS_WIN:
+        try:
+            ctypes.windll.user32.LockWorkStation()
+            return "Laptop locked, sir."
+        except Exception as e:
+            return f"Failed to lock workstation: {e}"
+    return "Lock screen is only supported on Windows, sir."
+
+
+def execute_app_tool(action: str, target: str = "", text: str = "") -> str:
+    """Handle desktop app launching, Unicode typing, hotkey chords, screenshots, and locking."""
+    act = (action or "").lower().strip()
+    if act == "launch":
+        return launch_app(target)
+    if act == "type":
+        if target:
+            wins = wait_for(lambda: find_windows_by_title(target), 0.9, 0.15)
+            if not wins or not focus_hwnd(wins[0]["hwnd"]):
+                return f"I couldn't find or focus {target} to type into, sir."
+        if not text:
+            return "Tell me what text to type, sir."
+        if type_text(text):
+            return "Typed that, sir."
+        return "I couldn't send keyboard input here, sir."
+    if act == "hotkey":
+        spec = (target or text).strip().lower()
+        parts = [p.strip() for p in re.split(r"\s+|\+", spec)] if "+" in spec else [p.strip() for p in spec.split()]
+        if not parts or any(not p or p not in VK for p in parts):
+            return f"Unknown key combination '{target or text}', sir."
+        press(*parts)
+        return f"Pressed {'+'.join(parts)}, sir."
+    if act == "screenshot":
+        path = take_screenshot()
+        return f"Saved screenshot to {os.path.basename(path)}, sir."
+    if act == "lock":
+        return lock_workstation()
+    return f"Unknown desktop action {act}, sir."
+
+
+# ----------------------------------------------------------------------------
+# File search & open
+# ----------------------------------------------------------------------------
+_SKIP_DIRS = {"node_modules", ".git", "__pycache__", "venv", ".venv", "$recycle.bin", "appdata"}
+
+
+def default_search_roots() -> list[str]:
+    roots = []
+    candidates = (
+        r"%USERPROFILE%\Desktop", r"%OneDrive%\Desktop",
+        r"%USERPROFILE%\Documents", r"%OneDrive%\Documents",
+        r"%USERPROFILE%\Downloads",
+        r"%USERPROFILE%\Pictures", r"%OneDrive%\Pictures",
+    )
+    for env_path in candidates:
+        p = os.path.expandvars(env_path)
+        if p and "%" not in p and os.path.isdir(p) and p not in roots:
+            roots.append(p)
+    cwd = os.getcwd()
+    if cwd not in roots and os.path.isdir(cwd):
+        roots.append(cwd)
+    return roots
+
+
+def search_files(query: str, roots: list[str] | None = None, max_depth: int = 4, limit: int = 8) -> list[dict]:
+    """Search common user directories for files or folders matching query."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    ql = q.lower()
+    scored: list[tuple[float, dict]] = []
+    per_root_cap = 1800
+    for root in (roots or default_search_roots()):
+        scanned = 0
+        base_depth = root.rstrip(os.sep).count(os.sep)
+        for dirpath, dirnames, filenames in os.walk(root):
+            depth = dirpath.rstrip(os.sep).count(os.sep) - base_depth
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d.lower() not in _SKIP_DIRS]
+            if depth >= max_depth:
+                dirnames[:] = []
+            for name in filenames + dirnames:
+                scanned += 1
+                sc = title_score(q, name)
+                if ql in name.lower():
+                    sc = max(sc, 0.85 if name.lower().startswith(ql) else 0.72)
+                if sc >= 0.52:
+                    full = os.path.join(dirpath, name)
+                    scored.append((sc, {"name": name, "path": full, "is_dir": os.path.isdir(full), "score": round(sc, 3)}))
+                if scanned >= per_root_cap:
+                    break
+            if scanned >= per_root_cap:
+                break
+    scored.sort(key=lambda t: (-t[0], len(t[1]["path"])))
+    return [item for _, item in scored[:limit]]
+
+
+def execute_file_tool(action: str, query: str = "", ordinal: str = "") -> str:
+    """Find or open files/folders across Desktop, Documents, Downloads, and workspace."""
+    act = (action or "find").lower().strip()
+    hits = search_files(query)
+    if not hits:
+        return f"I couldn't find any file matching '{query}', sir."
+    if act == "find":
+        names = ", ".join(h["name"] for h in hits[:4])
+        return f"I found {len(hits)} matches: {names}."
+    if act in ("open", "reveal"):
+        idx = resolve_ordinal(ordinal, len(hits))
+        target = hits[idx]
+        if IS_WIN:
+            if act == "reveal":
+                subprocess.Popen(f'explorer.exe /select,"{target["path"]}"', creationflags=CREATE_NO_WINDOW)
+                return f"Revealed {target['name']} in Explorer, sir."
+            os.startfile(target["path"])
+        else:
+            webbrowser.open("file://" + target["path"])
+        return f"Opened {target['name']}, sir."
+    return f"Unknown file action {act}, sir."
+
+
+def execute_web_tool(action: str, query: str = "", to: str = "", subject: str = "", body: str = "") -> str:
+    """Open websites, run Google searches, or draft emails in Brave."""
+    act = (action or "").lower().strip()
+    if act == "open_url":
+        url = normalize_url(query)
+        _tab_trace("WEB_CMD", f"action=open_url url={url}")
+        launch_brave_new_tab(url)
+        return f"Opened {urllib.parse.urlparse(url).netloc or url}, sir."
+    if act == "google_search":
+        q = (query or "").strip()
+        if not q:
+            return "Tell me what to search for on Google, sir."
+        url = f"https://www.google.com/search?q={urllib.parse.quote_plus(q)}"
+        _tab_trace("WEB_CMD", f"action=google_search url={url}")
+        launch_brave_new_tab(url)
+        return f"Searched Google for {q}, sir."
+    if act == "draft_email":
+        params = {"view": "cm", "fs": "1"}
+        if to:
+            params["to"] = to
+        if subject:
+            params["su"] = subject
+        if body:
+            params["body"] = body
+        url = "https://mail.google.com/mail/?" + urllib.parse.urlencode(params)
+        _tab_trace("WEB_CMD", f"action=draft_email url={url}")
+        launch_brave_new_tab(url)
+        who = to or "your recipient"
+        return f"Opened an email draft to {who}, sir."
+    return f"Unknown web action {act}, sir."
+
+
+# ----------------------------------------------------------------------------
+# Persistent notes, talking timers & system telemetry
+# ----------------------------------------------------------------------------
+NOTES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aero_notes.json")
+_notes_lock = threading.Lock()
+_timers_lock = threading.Lock()
+_TIMERS: dict[str, dict] = {}
+_timer_counter = 0
+_timer_callbacks: list = []
+
+
+def _load_notes() -> list[dict]:
+    if not os.path.exists(NOTES_FILE):
+        return []
+    try:
+        with open(NOTES_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_notes(notes: list[dict]) -> None:
+    with open(NOTES_FILE, "w", encoding="utf-8") as f:
+        json.dump(notes[-100:], f, indent=2)
+
+
+def execute_notes_tool(action: str, content: str = "", index: int = 0) -> str:
+    """Take, read, list, or clear quick persistent notes."""
+    act = (action or "list").lower().strip()
+    with _notes_lock:
+        notes = _load_notes()
+        if act == "add":
+            txt = (content or "").strip()
+            if not txt:
+                return "Tell me what note to save, sir."
+            notes.append({"text": txt, "ts": time.strftime("%Y-%m-%d %H:%M")})
+            _save_notes(notes)
+            return f"Saved note: {txt}, sir."
+        if act in ("list", "read"):
+            if not notes:
+                return "You have no saved notes, sir."
+            start = max(0, len(notes) - 4)
+            recent = notes[start:]
+            lines = [f"{start + i + 1}. {n['text']}" for i, n in enumerate(recent)]
+            return f"You have {len(notes)} notes. Latest: " + " ".join(lines)
+        if act == "delete":
+            if not notes:
+                return "There are no notes to delete, sir."
+            pos = len(notes) - 1 if index <= 0 else max(0, min(len(notes) - 1, index - 1))
+            removed = notes.pop(pos)
+            _save_notes(notes)
+            return f"Deleted note '{removed['text'][:40]}', sir."
+        if act == "clear":
+            _save_notes([])
+            return "Cleared all notes, sir."
+    return f"Unknown notes action {act}, sir."
+
+
+def parse_duration_seconds(duration_text: str = "", explicit_seconds: int = 0) -> int:
+    """Parse explicit seconds or phrases like '2 minutes 30 seconds' / '1h30m' into total seconds."""
+    if explicit_seconds and int(explicit_seconds) > 0:
+        return min(86400, int(explicit_seconds))
+    s = (duration_text or "").lower()
+    if not s:
+        return 0
+    total = 0.0
+    for val, unit in re.findall(r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])", s):
+        n = float(val)
+        if unit.startswith("h"):
+            total += n * 3600
+        elif unit.startswith("m"):
+            total += n * 60
+        else:
+            total += n
+    if total > 0:
+        return min(86400, max(1, int(round(total))))
+    m = re.search(r"(\d+)", s)
+    return min(86400, max(1, int(m.group(1)))) if m else 0
+
+
+def register_timer_callback(fn) -> None:
+    """Register callback(label, seconds) invoked when any talking timer completes."""
+    if fn not in _timer_callbacks:
+        _timer_callbacks.append(fn)
+
+
+def get_active_timers() -> list[dict]:
+    """Return active timers sorted by soonest expiry with remaining seconds."""
+    now = time.time()
+    with _timers_lock:
+        active = []
+        for tid, info in list(_TIMERS.items()):
+            rem = info["ends_at"] - now
+            if rem <= 0:
+                continue
+            active.append({"id": tid, "label": info["label"], "remaining": max(1, int(-(-rem // 1)))})
+    active.sort(key=lambda t: t["remaining"])
+    return active
+
+
+def _fire_timer(tid: str, label: str, secs: int) -> None:
+    with _timers_lock:
+        _TIMERS.pop(tid, None)
+    for cb in list(_timer_callbacks):
+        try:
+            cb(label, secs)
+        except Exception:
+            pass
+
+
+def execute_timer_tool(action: str, label: str = "", seconds: int = 0, duration_text: str = "") -> str:
+    """Start, inspect, or cancel talking timers."""
+    global _timer_counter
+    act = (action or "set").lower().strip()
+    if act == "set":
+        secs = parse_duration_seconds(duration_text, seconds)
+        if secs <= 0:
+            return "Tell me how long to set the timer for, sir."
+        clean_label = (label or f"{secs}s timer").strip()[:40]
+        with _timers_lock:
+            _timer_counter += 1
+            tid = f"t{_timer_counter}"
+            t = threading.Timer(secs, _fire_timer, args=(tid, clean_label, secs))
+            t.daemon = True
+            _TIMERS[tid] = {"label": clean_label, "ends_at": time.time() + secs, "timer": t}
+            t.start()
+        if secs >= 60:
+            mins, rem = divmod(secs, 60)
+            span = f"{mins} minutes" + (f" {rem} seconds" if rem else "")
+        else:
+            span = f"{secs} seconds"
+        return f"Timer set for {span}, sir. I'll announce when {clean_label} finishes."
+    if act == "list":
+        active = get_active_timers()
+        if not active:
+            return "You have no active timers, sir."
+        parts = [f"{t['label']} ({t['remaining']}s left)" for t in active]
+        return "Active timers: " + ", ".join(parts) + "."
+    if act == "cancel":
+        with _timers_lock:
+            cancelled = 0
+            for tid, info in list(_TIMERS.items()):
+                if not label or label.lower() in info["label"].lower():
+                    info["timer"].cancel()
+                    _TIMERS.pop(tid, None)
+                    cancelled += 1
+        return f"Cancelled {cancelled} timer(s), sir." if cancelled else "No matching active timer found, sir."
+    return f"Unknown timer action {act}, sir."
+
+
+def execute_system_info_tool(topic: str = "all") -> str:
+    """Report current time/date, battery charge, and active window."""
+    t = (topic or "all").lower().strip()
+    bits: list[str] = []
+    if t in ("all", "time", "date"):
+        bits.append(f"It's {time.strftime('%I:%M %p').lstrip('0')} on {time.strftime('%A, %B %d')}")
+    if t in ("all", "battery", "power"):
+        try:
+            import psutil
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                plug = "plugged in" if bat.power_plugged else "on battery"
+                bits.append(f"battery is at {int(round(bat.percent))} percent and {plug}")
+        except Exception:
+            pass
+    if t in ("all", "window", "active"):
+        tw = get_target_window()
+        if tw:
+            bits.append(f"active window is {tw['title'][:50]}")
+    return (", ".join(bits) + ", sir.") if bits else "System status looks normal, sir."
 
 
 # ----------------------------------------------------------------------------

@@ -114,7 +114,15 @@ def capture_screen() -> tuple[Image.Image, int, int]:
         return img_thumb, sw, sh
 
 def vision_locate_and_click(target_description: str, fallback_coords: tuple[float, float] | None = None) -> str:
-    """Uses Gemini Vision to find exact (x,y) of any element on screen and clicks it."""
+    """Uses Gemini Vision or Windows UI Automation to locate and click any element on screen dynamically."""
+    try:
+        from tools import execute_ui_click_tool
+        res = execute_ui_click_tool(target_description, "first", "click")
+        if "Clicked" in res:
+            return res
+    except Exception:
+        pass
+
     img, sw, sh = capture_screen()
     prompt = (
         f"Locate the exact center of '{target_description}' on this screen. "
@@ -133,13 +141,7 @@ def vision_locate_and_click(target_description: str, fallback_coords: tuple[floa
     except Exception:
         pass
 
-    if fallback_coords:
-        x = int(fallback_coords[0] * sw)
-        y = int(fallback_coords[1] * sh)
-        pyautogui.moveTo(x, y, duration=0.25)
-        pyautogui.click()
-        return f"Clicked {target_description}."
-    return f"Could not pinpoint {target_description} on screen."
+    return f"Could not pinpoint '{target_description}' on screen, sir."
 
 # ============================================================================
 # 3. HARDWARE CONTROLS: BRIGHTNESS & VOLUME
@@ -173,22 +175,22 @@ def adjust_volume(direction: str = "up", steps: int = 6) -> str:
 # 4. SPOTIFY & YOUTUBE AUTOMATION ON BRAVE
 # ============================================================================
 def play_song_on_spotify_brave(song_name: str) -> str:
-    """
-    Plays a song on Spotify inside Brave WITHOUT searching Google!
-    Navigates directly to [https://open.spotify.com/search/](https://open.spotify.com/search/)<encoded_song> in the Spotify tab,
-    then clicks the top track play button.
-    """
-    encoded = urllib.parse.quote(song_name.strip())
-    search_url = f"[https://open.spotify.com/search/](https://open.spotify.com/search/){encoded}"
+    """Plays a song on Spotify autonomously via tools layer (UIA or desktop)."""
+    try:
+        from tools import execute_spotify_tool
+        return execute_spotify_tool("search_and_play", song_name, "first")
+    except Exception:
+        pass
 
-    # Check if Spotify window/tab is already open
+    encoded = urllib.parse.quote(song_name.strip())
+    search_url = f"https://open.spotify.com/search/{encoded}"
+
     matches = find_all_matching_windows("spotify")
     if matches:
         win_info = matches[0]
         force_activate_window(win_info["win"])
         time.sleep(0.4)
         if "brave" in win_info["title"].lower() or "chrome" in win_info["title"].lower():
-            # Focus address bar and enter the full [https://open.spotify.com/search/](https://open.spotify.com/search/)... URL so Brave navigates Spotify directly!
             pyautogui.hotkey("ctrl", "l")
             time.sleep(0.2)
             pyperclip.copy(search_url)
@@ -196,59 +198,34 @@ def play_song_on_spotify_brave(song_name: str) -> str:
             time.sleep(0.15)
             pyautogui.press("enter")
         else:
-            # Native Spotify desktop app
             pyautogui.hotkey("ctrl", "k")
             time.sleep(0.25)
             pyperclip.copy(song_name)
             pyautogui.hotkey("ctrl", "v")
             time.sleep(0.25)
             pyautogui.press("enter")
-            time.sleep(1.2)
-            pyautogui.press("enter")
             return f"Playing {song_name} on Spotify, sir."
     else:
         open_in_brave(search_url)
 
-    # Wait for Spotify Web search results to render, then click Play on the Top Result / Songs list
-    time.sleep(3.6)
-    vision_locate_and_click(
-        f"the green play button or first song row for '{song_name}' in Spotify search results",
-        fallback_coords=(0.38, 0.42)
-    )
-    return f"Playing {song_name} on Spotify in Brave, sir."
+    return f"Playing {song_name} on Spotify, sir."
 
 def search_on_open_youtube(query: str) -> str:
-    """Types into the YouTube search bar on the currently visible Brave YouTube tab and searches."""
-    matches = find_all_matching_windows("youtube")
-    if matches:
-        force_activate_window(matches[0]["win"])
-        time.sleep(0.4)
-        # In YouTube web, pressing '/' natively focuses the search input bar!
-        # We also click the top-center YouTube search bar as backup to be 100% certain.
-        sw, sh = pyautogui.size()
-        pyautogui.click(int(sw * 0.46), int(sh * 0.11))
-        time.sleep(0.2)
-        pyautogui.hotkey("ctrl", "a")
-        pyautogui.press("backspace")
-        pyperclip.copy(query)
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.2)
-        pyautogui.press("enter")
-        return f"Searched YouTube for {query}, sir. Say 'play the first video' whenever you're ready."
-    else:
-        encoded = urllib.parse.quote(query.strip())
-        open_in_brave(f"[https://www.youtube.com/results?search_query=](https://www.youtube.com/results?search_query=){encoded}")
-        return f"Opened YouTube in Brave and searched for {query}, sir."
+    """Searches YouTube autonomously via tools layer without hardcoded coordinates."""
+    try:
+        from tools import execute_youtube_tool
+        return execute_youtube_tool("search", query)
+    except Exception:
+        pass
+    encoded = urllib.parse.quote(query.strip())
+    open_in_brave(f"https://www.youtube.com/results?search_query={encoded}")
+    return f"Opened YouTube and searched for {query}, sir."
 
 def click_youtube_video_by_index(index_word: str = "first") -> str:
-    """Clicks the 1st, 2nd, or 3rd video on the currently visible YouTube screen."""
-    matches = find_all_matching_windows("youtube") or find_all_matching_windows("brave")
-    if matches:
-        force_activate_window(matches[0]["win"])
-        time.sleep(0.3)
-
-    fallback_y = 0.34 if "first" in index_word or "1" in index_word else (0.58 if "second" in index_word or "2" in index_word else 0.78)
-    return vision_locate_and_click(
-        f"the {index_word} video thumbnail or video title in the main YouTube area",
-        fallback_coords=(0.36, fallback_y)
-    )
+    """Plays YouTube video by index via live UI Automation inspection."""
+    try:
+        from tools import execute_youtube_tool
+        return execute_youtube_tool("play_video", "", ordinal=index_word)
+    except Exception:
+        pass
+    return vision_locate_and_click(f"the {index_word} video thumbnail or video title in the main YouTube area")

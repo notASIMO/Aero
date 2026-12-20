@@ -1,0 +1,765 @@
+"""Ultra-low-latency streaming TTS engine for Aero OS (Jarvis, Ultron, and Edge/WinRT/SAPI fallbacks).
+
+Uses in-memory Piper ONNX synthesis streamed directly to sounddevice as int16 PCM
+(zero disk MP3 writes) with ~20ms barge-in polling and exact first-frame `on_audio_start`
+synchronization.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import glob
+import io
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import wave
+from typing import Callable, Optional
+
+import numpy as np
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+TTS_CACHE_DIR = os.path.join(BASE_DIR, ".tts_cache")
+POWERSHELL_EXE = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+CREATE_NO_WINDOW = 0x08000000
+
+DEFAULT_PERSONA = "jarvis"
+EDGE_VOICE = "en-GB-OliverNeural"
+EDGE_RATE = "+18%"
+EDGE_PITCH = "-10Hz"
+
+_VALID_PERSONAS = {"jarvis", "ultron", "edge", "oliver"}
+_JARVIS_CANDIDATES = ("en_GB-jarvis-high.onnx", "en_GB-alan-low.onnx")
+_ULTRON_CANDIDATES = ("en_US-ryan-low.onnx", "en_US-ryan-medium.onnx", "en_GB-jarvis-high.onnx")
+
+_persona_lock = threading.Lock()
+_active_persona: str = DEFAULT_PERSONA
+
+_model_lock = threading.Lock()
+_voice_cache: dict[str, object] = {}
+_warm_started = False
+
+
+def _normalize_persona(persona: Optional[str]) -> str:
+    p = (persona or "").strip().lower()
+    if p in _VALID_PERSONAS:
+        return p
+    if p in ("baritone", "dark", "robot"):
+        return "ultron"
+    if p in ("british", "default"):
+        return "jarvis"
+    return DEFAULT_PERSONA
+
+
+def get_persona() -> str:
+    """Return the currently configured TTS persona ('jarvis', 'ultron', 'edge', or 'oliver')."""
+    with _persona_lock:
+        return _active_persona
+
+
+def set_persona(persona: str) -> str:
+    """Set the active TTS persona and asynchronously warm up its model if needed."""
+    global _active_persona
+    chosen = _normalize_persona(persona)
+    with _persona_lock:
+        _active_persona = chosen
+    if chosen in ("jarvis", "ultron"):
+        warm_up(blocking=False)
+    return chosen
+
+
+def _find_model_path(candidates: tuple[str, ...]) -> Optional[str]:
+    """Dynamically locate the first matching ONNX voice model under BASE_DIR/.tts_cache."""
+    if not os.path.isdir(TTS_CACHE_DIR):
+        return None
+    all_onnx = glob.glob(os.path.join(TTS_CACHE_DIR, "**", "*.onnx"), recursive=True)
+    if not all_onnx:
+        return None
+    by_name = {os.path.basename(p).lower(): p for p in all_onnx}
+    for name in candidates:
+        hit = by_name.get(name.lower())
+        if hit and os.path.isfile(hit):
+            return hit
+    return all_onnx[0]
+
+
+def _resolve_model_for_persona(persona: str) -> Optional[str]:
+    if persona == "ultron":
+        return _find_model_path(_ULTRON_CANDIDATES)
+    return _find_model_path(_JARVIS_CANDIDATES)
+
+
+def _load_piper_voice(model_path: str):
+    """Load and cache a PiperVoice instance thread-safely."""
+    with _model_lock:
+        cached = _voice_cache.get(model_path)
+        if cached is not None:
+            return cached
+        from piper_tts import PiperVoice
+        voice = PiperVoice.load(model_path)
+        _voice_cache[model_path] = voice
+        return voice
+
+
+ULTRON_LENGTH_SCALE = 0.90
+JARVIS_LENGTH_SCALE = 1.0 / 1.06
+
+
+def _warm_worker(persona: str) -> None:
+    try:
+        if persona in ("edge", "oliver"):
+            return
+        model_path = _resolve_model_for_persona(persona)
+        if not model_path:
+            return
+        voice = _load_piper_voice(model_path)
+        from piper_tts import SynthesisConfig
+        cfg = SynthesisConfig(length_scale=JARVIS_LENGTH_SCALE if persona == "jarvis" else ULTRON_LENGTH_SCALE)
+        for _ in voice.synthesize("ok", cfg):
+            break
+    except Exception:
+        pass
+
+
+def warm_up(blocking: bool = False) -> None:
+    """Pre-load and warm the active PiperVoice model asynchronously (or blocking if requested)."""
+    global _warm_started
+    _warm_started = True
+    persona = get_persona()
+    if blocking:
+        _warm_worker(persona)
+        return
+    t = threading.Thread(target=_warm_worker, args=(persona,), daemon=True, name="voice-warmup")
+    t.start()
+
+
+def _clean_text(text: str) -> str:
+    cleaned = re.sub(r"[*#`_~]", "", text or "")
+    cleaned = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _split_clauses(text: str) -> list[str]:
+    """Split text into short natural clauses for low time-to-first-audio streaming."""
+    clean = _clean_text(text)
+    if not clean:
+        return []
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
+    clauses: list[str] = []
+    for sent in sentences:
+        if len(sent) > 72:
+            sub = [p.strip() for p in re.split(r"(?<=[,;:])\s+|\s+(?:—|--)\s+", sent) if p.strip()]
+            clauses.extend(sub or [sent])
+        else:
+            clauses.append(sent)
+
+    merged: list[str] = []
+    for c in clauses:
+        if merged and len(merged[-1]) < 18:
+            merged[-1] = f"{merged[-1]} {c}".strip()
+        else:
+            merged.append(c)
+    return merged or [clean]
+
+
+class UltronDspProcessor:
+    """Stateful baritone + 6ms metallic comb processor avoiding chunk boundary clicks and pumping."""
+
+    def __init__(self, sample_rate: int, pitch_factor: float = 0.85, delay_ms: float = 6.0, feedback: float = 0.22):
+        self.sample_rate = max(8000, int(sample_rate))
+        self.pitch_factor = pitch_factor
+        self.delay = max(1, int(round(self.sample_rate * (delay_ms / 1000.0))))
+        self.feedback = feedback
+        self._tail_len = self.delay * 4
+        self._prev_pitched = np.zeros(0, dtype=np.float32)
+
+    def process(self, audio_float: np.ndarray) -> np.ndarray:
+        x = np.asarray(audio_float, dtype=np.float32)
+        if x.size < 16:
+            return x
+
+        out_len = max(1, int(round(x.size / self.pitch_factor)))
+        src_idx = np.linspace(0.0, float(x.size - 1), out_len, dtype=np.float32)
+        pitched = np.interp(src_idx, np.arange(x.size, dtype=np.float32), x).astype(np.float32)
+
+        # Carry previous pitched tail across chunks for continuous comb delay without boundary clicks
+        buf = np.concatenate([self._prev_pitched, pitched]) if self._prev_pitched.size else pitched
+        comb = buf.copy()
+        for k in range(1, 5):
+            shift = self.delay * k
+            if shift >= comb.size:
+                break
+            comb[shift:] += (self.feedback ** k) * buf[:-shift]
+
+        out = comb[self._prev_pitched.size:]
+        self._prev_pitched = buf[-self._tail_len:].copy()
+
+        # Uniform fixed gain + soft saturation (zero per-chunk AGC pumping)
+        driven = out * 0.78
+        sat = np.tanh(driven * 1.15) / np.tanh(1.15)
+        return np.clip(sat, -1.0, 1.0).astype(np.float32)
+
+    def flush_tail(self) -> np.ndarray:
+        if not self._prev_pitched.size:
+            return np.zeros(0, dtype=np.float32)
+        zeros = np.zeros(self._tail_len, dtype=np.float32)
+        buf = np.concatenate([self._prev_pitched, zeros])
+        comb = buf.copy()
+        for k in range(1, 5):
+            shift = self.delay * k
+            if shift >= comb.size:
+                break
+            comb[shift:] += (self.feedback ** k) * buf[:-shift]
+        out = comb[self._prev_pitched.size:]
+        fade = np.linspace(1.0, 0.0, out.size, dtype=np.float32)
+        out = out * fade
+        self._prev_pitched = np.zeros(0, dtype=np.float32)
+        sat = np.tanh((out * 0.78) * 1.15) / np.tanh(1.15)
+        return np.clip(sat, -1.0, 1.0).astype(np.float32)
+
+
+def _apply_ultron_dsp(audio_float: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Apply clean baritone pitch shift (~0.85x) and +6ms metallic comb resonance with soft saturation."""
+    return UltronDspProcessor(sample_rate).process(audio_float)
+
+
+def _q_put_interruptible(
+    q: "queue.Queue[tuple[str, object]]",
+    item: tuple[str, object],
+    stop_event: threading.Event,
+    cleanup_path: Optional[str] = None,
+) -> bool:
+    """Put item into a bounded queue with timeout polling so producers never deadlock on interrupt."""
+    while not stop_event.is_set():
+        try:
+            q.put(item, timeout=0.05)
+            return True
+        except queue.Full:
+            continue
+    if cleanup_path:
+        try:
+            os.remove(cleanup_path)
+        except Exception:
+            pass
+    return False
+
+
+def _drain_queue(q: "queue.Queue[tuple[str, object]]") -> None:
+    while True:
+        try:
+            kind, payload = q.get_nowait()
+            if kind == "file" and payload:
+                try:
+                    os.remove(str(payload))
+                except Exception:
+                    pass
+        except queue.Empty:
+            break
+
+
+def _float_to_int16(audio_float: np.ndarray) -> np.ndarray:
+    scaled = np.clip(audio_float * 32767.0, -32767.0, 32767.0)
+    return scaled.astype(np.int16)
+
+
+def _stream_pcm_blocks(
+    pcm_iter,
+    interrupt_event: threading.Event,
+    on_audio_start: Optional[Callable[[], None]] = None,
+) -> bool:
+    """Stream (sample_rate, int16_array) items via sounddevice with 20ms interrupt polling."""
+    import sounddevice as sd
+
+    started = False
+    was_aborted = False
+    stream = None
+    current_sr = 0
+    block_frames = 0
+
+    try:
+        for sr, pcm in pcm_iter:
+            if interrupt_event.is_set():
+                if stream is not None and not was_aborted:
+                    try:
+                        stream.abort()
+                        was_aborted = True
+                    except Exception:
+                        pass
+                return started
+
+            if pcm is None or len(pcm) == 0:
+                continue
+
+            arr = np.asarray(pcm, dtype=np.int16)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+
+            if stream is None or sr != current_sr:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
+                current_sr = int(sr)
+                block_frames = max(1, int(current_sr * 0.02))
+                stream = sd.OutputStream(
+                    samplerate=current_sr,
+                    channels=arr.shape[1],
+                    dtype="int16",
+                    blocksize=block_frames,
+                )
+                stream.start()
+
+            total = arr.shape[0]
+            pos = 0
+            while pos < total:
+                if interrupt_event.is_set():
+                    if not was_aborted:
+                        try:
+                            stream.abort()
+                            was_aborted = True
+                        except Exception:
+                            pass
+                    return started
+
+                end = min(total, pos + block_frames)
+                frame = np.ascontiguousarray(arr[pos:end])
+                if not started:
+                    started = True
+                    if on_audio_start is not None:
+                        try:
+                            on_audio_start()
+                        except Exception:
+                            pass
+                stream.write(frame)
+                pos = end
+
+        return started
+    finally:
+        if stream is not None:
+            try:
+                if interrupt_event.is_set():
+                    if not was_aborted:
+                        stream.abort()
+                else:
+                    stream.stop()
+            except Exception:
+                pass
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+def _speak_piper(
+    text: str,
+    persona: str,
+    interrupt_event: threading.Event,
+    on_audio_start: Optional[Callable[[], None]] = None,
+) -> bool:
+    model_path = _resolve_model_for_persona(persona)
+    if not model_path:
+        raise FileNotFoundError("No Piper ONNX voice model found in .tts_cache")
+
+    voice = _load_piper_voice(model_path)
+    from piper_tts import SynthesisConfig
+
+    length_scale = JARVIS_LENGTH_SCALE if persona == "jarvis" else ULTRON_LENGTH_SCALE
+    syn_cfg = SynthesisConfig(length_scale=length_scale)
+    clauses = _split_clauses(text)
+    if not clauses:
+        return False
+
+    audio_q: "queue.Queue[tuple[str, object]]" = queue.Queue(maxsize=6)
+    stop_prod = threading.Event()
+
+    def _should_stop() -> bool:
+        return interrupt_event.is_set() or stop_prod.is_set()
+
+    class _StopFlag:
+        def is_set(self) -> bool:
+            return _should_stop()
+
+    stop_proxy = _StopFlag()
+
+    def _producer() -> None:
+        dsp: Optional[UltronDspProcessor] = None
+        last_sr = 0
+        try:
+            for clause in clauses:
+                if _should_stop():
+                    break
+                for chunk in voice.synthesize(clause, syn_cfg):
+                    if _should_stop():
+                        break
+                    sr = int(chunk.sample_rate)
+                    last_sr = sr
+                    if persona == "ultron":
+                        if dsp is None or dsp.sample_rate != sr:
+                            dsp = UltronDspProcessor(sr)
+                        processed = dsp.process(chunk.audio_float_array)
+                        pcm = _float_to_int16(processed)
+                    else:
+                        pcm = chunk.audio_int16_array
+                    if not _q_put_interruptible(audio_q, ("pcm", (sr, pcm)), stop_proxy):  # type: ignore[arg-type]
+                        return
+            if persona == "ultron" and dsp is not None and not _should_stop() and last_sr:
+                tail = dsp.flush_tail()
+                if tail.size:
+                    _q_put_interruptible(audio_q, ("pcm", (last_sr, _float_to_int16(tail))), stop_proxy)  # type: ignore[arg-type]
+        except Exception as exc:
+            _q_put_interruptible(audio_q, ("err", exc), stop_proxy)  # type: ignore[arg-type]
+        finally:
+            try:
+                audio_q.put(("done", None), timeout=0.05)
+            except queue.Full:
+                pass
+
+    prod = threading.Thread(target=_producer, daemon=True, name="piper-synth")
+    prod.start()
+
+    errors: list[Exception] = []
+
+    def _iter_pcm():
+        while True:
+            if interrupt_event.is_set():
+                break
+            try:
+                kind, payload = audio_q.get(timeout=0.025)
+            except queue.Empty:
+                continue
+            if kind == "done":
+                break
+            if kind == "err":
+                errors.append(payload)  # type: ignore[arg-type]
+                break
+            yield payload  # type: ignore[misc]
+
+    try:
+        spoke = _stream_pcm_blocks(_iter_pcm(), interrupt_event, on_audio_start=on_audio_start)
+    finally:
+        stop_prod.set()
+        _drain_queue(audio_q)
+        prod.join(timeout=0.5)
+        _drain_queue(audio_q)
+
+    if errors and not spoke:
+        raise errors[0]
+    return spoke
+
+
+def _speak_edge_tts(
+    text: str,
+    interrupt_event: threading.Event,
+    on_audio_start: Optional[Callable[[], None]] = None,
+) -> bool:
+    import edge_tts
+    import pygame
+
+    clean = _clean_text(text)
+    if not clean:
+        return False
+
+    if not pygame.mixer.get_init():
+        pygame.mixer.init()
+
+    clauses = _split_clauses(clean)
+    tmp_dir = tempfile.gettempdir()
+    audio_q: "queue.Queue[tuple[str, object]]" = queue.Queue(maxsize=4)
+    stop_prod = threading.Event()
+
+    class _StopFlag:
+        def is_set(self) -> bool:
+            return interrupt_event.is_set() or stop_prod.is_set()
+
+    stop_proxy = _StopFlag()
+
+    def _synth_one(sentence: str, idx: int) -> str:
+        path = os.path.join(tmp_dir, f"aero_edge_{os.getpid()}_{threading.get_ident()}_{idx}_{int(time.time() * 1000)}.mp3")
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(
+                edge_tts.Communicate(sentence, EDGE_VOICE, rate=EDGE_RATE, pitch=EDGE_PITCH).save(path)
+            )
+        finally:
+            loop.close()
+        return path
+
+    def _producer() -> None:
+        try:
+            for idx, clause in enumerate(clauses):
+                if stop_proxy.is_set():
+                    break
+                mp3_path = _synth_one(clause, idx)
+                if stop_proxy.is_set():
+                    try:
+                        os.remove(mp3_path)
+                    except Exception:
+                        pass
+                    break
+                if not _q_put_interruptible(audio_q, ("file", mp3_path), stop_proxy, cleanup_path=mp3_path):  # type: ignore[arg-type]
+                    break
+        except Exception as exc:
+            _q_put_interruptible(audio_q, ("err", exc), stop_proxy)  # type: ignore[arg-type]
+        finally:
+            try:
+                audio_q.put(("done", None), timeout=0.05)
+            except queue.Full:
+                pass
+
+    prod = threading.Thread(target=_producer, daemon=True, name="edge-tts-synth")
+    prod.start()
+
+    started = False
+    try:
+        while True:
+            if interrupt_event.is_set():
+                break
+            try:
+                kind, payload = audio_q.get(timeout=0.025)
+            except queue.Empty:
+                continue
+            if kind == "done":
+                break
+            if kind == "err":
+                if not started:
+                    raise payload  # type: ignore[misc]
+                break
+            path = str(payload)
+            try:
+                if interrupt_event.is_set():
+                    continue
+                pygame.mixer.music.load(path)
+                if not started:
+                    started = True
+                    if on_audio_start is not None:
+                        try:
+                            on_audio_start()
+                        except Exception:
+                            pass
+                pygame.mixer.music.play()
+                while pygame.mixer.music.get_busy():
+                    if interrupt_event.is_set():
+                        pygame.mixer.music.stop()
+                        break
+                    time.sleep(0.02)
+                try:
+                    pygame.mixer.music.unload()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+    finally:
+        stop_prod.set()
+        _drain_queue(audio_q)
+        prod.join(timeout=0.5)
+        _drain_queue(audio_q)
+    return started
+
+
+def _speak_winrt(
+    text: str,
+    interrupt_event: threading.Event,
+    on_audio_start: Optional[Callable[[], None]] = None,
+) -> bool:
+    if sys.platform != "win32":
+        raise RuntimeError("WinRT SpeechSynthesizer is only supported on Windows")
+
+    clean = _clean_text(text)
+    if not clean:
+        return False
+
+    import winsdk.windows.media.speechsynthesis as ss
+    import winsdk.windows.storage.streams as st
+
+    async def _synth_wav() -> bytes:
+        synth = ss.SpeechSynthesizer()
+        stream = await synth.synthesize_text_to_stream_async(clean)
+        size = int(stream.size)
+        reader = st.DataReader(stream.get_input_stream_at(0))
+        await reader.load_async(size)
+        buf = bytearray(size)
+        reader.read_bytes(buf)
+        return bytes(buf)
+
+    loop = asyncio.new_event_loop()
+    try:
+        wav_bytes = loop.run_until_complete(_synth_wav())
+    finally:
+        loop.close()
+
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sr = wf.getframerate()
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        frames = wf.readframes(wf.getnframes())
+
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported WinRT sample width: {sampwidth}")
+
+    pcm = np.frombuffer(frames, dtype=np.int16)
+    if channels > 1:
+        pcm = pcm.reshape(-1, channels)
+
+    try:
+        return _stream_pcm_blocks([(sr, pcm)], interrupt_event, on_audio_start=on_audio_start)
+    except Exception:
+        if interrupt_event.is_set():
+            return False
+        import winsound
+        if on_audio_start is not None:
+            try:
+                on_audio_start()
+            except Exception:
+                pass
+        winsound.PlaySound(wav_bytes, winsound.SND_MEMORY)
+        return True
+
+
+def _speak_powershell(
+    text: str,
+    interrupt_event: threading.Event,
+    on_audio_start: Optional[Callable[[], None]] = None,
+) -> bool:
+    clean = _clean_text(text)
+    if not clean:
+        return False
+    if not os.path.exists(POWERSHELL_EXE):
+        raise FileNotFoundError(f"PowerShell executable not found at {POWERSHELL_EXE}")
+
+    ps_cmd = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$t = [Console]::In.ReadToEnd(); "
+        "if ($t) { $s.Speak($t) }"
+    )
+    proc = subprocess.Popen(
+        [POWERSHELL_EXE, "-NoProfile", "-Command", ps_cmd],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+    )
+    try:
+        if proc.stdin is not None:
+            proc.stdin.write(clean.encode("utf-8"))
+            proc.stdin.close()
+    except Exception as exc:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
+        raise RuntimeError(f"PowerShell TTS stdin failed: {exc}") from exc
+
+    # Brief check that PowerShell didn't immediately crash before firing on_audio_start
+    time.sleep(0.05)
+    rc = proc.poll()
+    if rc is not None:
+        err_txt = ""
+        try:
+            err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip() if proc.stderr else ""
+        except Exception:
+            pass
+        if rc != 0:
+            raise RuntimeError(f"PowerShell TTS failed ({rc}): {err_txt}")
+        if on_audio_start is not None:
+            try:
+                on_audio_start()
+            except Exception:
+                pass
+        return True
+
+    if on_audio_start is not None:
+        try:
+            on_audio_start()
+        except Exception:
+            pass
+
+    while proc.poll() is None:
+        if interrupt_event.is_set():
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            return True
+        time.sleep(0.02)
+
+    if proc.returncode != 0:
+        err_txt = ""
+        try:
+            err_txt = proc.stderr.read().decode("utf-8", errors="ignore").strip() if proc.stderr else ""
+        except Exception:
+            pass
+        raise RuntimeError(f"PowerShell TTS exited {proc.returncode}: {err_txt}")
+    return True
+
+
+def speak_text(
+    text: str,
+    interrupt_event: Optional[threading.Event] = None,
+    on_audio_start: Optional[Callable[[], None]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
+    persona: Optional[str] = None,
+) -> bool:
+    """Speak text using the active persona with automatic low-latency fallbacks.
+
+    Chain:
+    - 'jarvis' / 'ultron': Piper ONNX -> edge-tts -> WinRT SpeechSynthesizer -> PowerShell SAPI
+    - 'edge' / 'oliver':   edge-tts   -> Piper ONNX -> WinRT SpeechSynthesizer -> PowerShell SAPI
+    """
+    clean = _clean_text(text)
+    if not clean:
+        return False
+
+    ev = interrupt_event if interrupt_event is not None else threading.Event()
+    if ev.is_set():
+        return False
+
+    chosen = _normalize_persona(persona) if persona is not None else get_persona()
+
+    if chosen in ("edge", "oliver"):
+        chain = [
+            ("edge_tts", lambda: _speak_edge_tts(clean, ev, on_audio_start=on_audio_start)),
+            ("piper", lambda: _speak_piper(clean, DEFAULT_PERSONA, ev, on_audio_start=on_audio_start)),
+            ("winrt", lambda: _speak_winrt(clean, ev, on_audio_start=on_audio_start)),
+            ("powershell", lambda: _speak_powershell(clean, ev, on_audio_start=on_audio_start)),
+        ]
+    else:
+        chain = [
+            ("piper", lambda: _speak_piper(clean, chosen, ev, on_audio_start=on_audio_start)),
+            ("edge_tts", lambda: _speak_edge_tts(clean, ev, on_audio_start=on_audio_start)),
+            ("winrt", lambda: _speak_winrt(clean, ev, on_audio_start=on_audio_start)),
+            ("powershell", lambda: _speak_powershell(clean, ev, on_audio_start=on_audio_start)),
+        ]
+
+    errors: list[str] = []
+    for name, fn in chain:
+        if ev.is_set():
+            return False
+        try:
+            ok = fn()
+            if ok:
+                return True
+            if ev.is_set():
+                return False
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            continue
+
+    if errors and on_error is not None:
+        try:
+            on_error(" | ".join(errors))
+        except Exception:
+            pass
+    return False

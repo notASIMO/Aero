@@ -6,10 +6,17 @@ Groq or OpenAI-compatible endpoints, eliminating wait times.
 """
 
 import os
+import ssl
 import json
 import asyncio
+import weakref
 from typing import AsyncGenerator, List, Dict, Any, Optional
 import httpx
+try:
+    import httpcore  # noqa: F401
+except Exception:
+    pass
+_DEFAULT_SSL_CONTEXT = ssl.create_default_context()
 from config import BASE_DIR, GROQ_API_KEY, GEMINI_API_KEY
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
@@ -26,17 +33,45 @@ class AsyncStreamingLLM:
     """High-performance asynchronous streaming LLM client."""
 
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or GROQ_API_KEY or os.environ.get("GROQ_API_KEY", "").strip()
-        self._client: Optional[httpx.AsyncClient] = None
+        self._explicit_key = api_key
+        self._clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
+        self._fallback_client: Optional[httpx.AsyncClient] = None
+
+    @property
+    def api_key(self) -> str:
+        return (self._explicit_key or GROQ_API_KEY or os.environ.get("GROQ_API_KEY", "")).strip()
 
     async def get_client(self) -> httpx.AsyncClient:
-        if self._client is None or self._client.is_closed:
-            self._client = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=30.0))
-        return self._client
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            client = self._clients.get(loop)
+            if client is None or client.is_closed:
+                client = httpx.AsyncClient(
+                    verify=_DEFAULT_SSL_CONTEXT,
+                    timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=30.0),
+                )
+                self._clients[loop] = client
+            return client
+        if self._fallback_client is None or self._fallback_client.is_closed:
+            self._fallback_client = httpx.AsyncClient(
+                verify=_DEFAULT_SSL_CONTEXT,
+                timeout=httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=30.0),
+            )
+        return self._fallback_client
 
     async def close(self):
-        if self._client and not self._client.is_closed:
-            await self._client.aclose()
+        try:
+            loop = asyncio.get_running_loop()
+            client = self._clients.pop(loop, None)
+            if client and not client.is_closed:
+                await client.aclose()
+        except RuntimeError:
+            pass
+        if self._fallback_client and not self._fallback_client.is_closed:
+            await self._fallback_client.aclose()
 
     async def stream_tokens(
         self,
@@ -83,6 +118,7 @@ class AsyncStreamingLLM:
                         json=payload,
                     ) as response:
                         if response.status_code == 200:
+                            yielded = False
                             async for line in response.aiter_lines():
                                 line = line.strip()
                                 if not line or not line.startswith("data:"):
@@ -92,13 +128,16 @@ class AsyncStreamingLLM:
                                     break
                                 try:
                                     chunk = json.loads(data_str)
-                                    delta = chunk.get("choices", [{}])[0].get("delta", {})
+                                    choices = chunk.get("choices") or []
+                                    delta = choices[0].get("delta", {}) if choices else {}
                                     content = delta.get("content", "")
                                     if content:
+                                        yielded = True
                                         yield content
                                 except Exception:
                                     continue
-                            return
+                            if yielded:
+                                return
                 except Exception:
                     continue
 
@@ -117,6 +156,7 @@ class AsyncStreamingLLM:
                     json=payload,
                 ) as response:
                     if response.status_code == 200:
+                        yielded = False
                         async for line in response.aiter_lines():
                             line = line.strip()
                             if not line or not line.startswith("data:"):
@@ -126,13 +166,16 @@ class AsyncStreamingLLM:
                                 break
                             try:
                                 chunk = json.loads(data_str)
-                                delta = chunk.get("choices", [{}])[0].get("delta", {})
+                                choices = chunk.get("choices") or []
+                                delta = choices[0].get("delta", {}) if choices else {}
                                 content = delta.get("content", "")
                                 if content:
+                                    yielded = True
                                     yield content
                             except Exception:
                                 continue
-                        return
+                        if yielded:
+                            return
             except Exception:
                 continue
 

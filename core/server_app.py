@@ -14,6 +14,7 @@ import time
 import json
 import asyncio
 from datetime import datetime
+from contextlib import asynccontextmanager
 from typing import Dict, Any, List, Set, AsyncGenerator, Optional
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -22,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from config import BASE_DIR, SERVER_PORT
+from core.mcp_bridge import default_mcp_client
 from core.unified_agents import (
     aero_agent,
     atlas_agent,
@@ -31,8 +33,30 @@ from core.unified_agents import (
     vibe_agent,
 )
 
-# Initialize FastAPI App
-app = FastAPI(title="Aero OS // High-Performance Multi-Agent System", version="2.0.0")
+# Connected WebSockets and SSE Subscriber Queues
+connected_websockets: Set[WebSocket] = set()
+sse_subscribers: Set[asyncio.Queue] = set()
+_active_background_tasks: Set[asyncio.Task] = set()
+_main_event_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+@asynccontextmanager
+async def lifespan(fastapi_app: FastAPI):
+    global _main_event_loop
+    _main_event_loop = asyncio.get_running_loop()
+    yield
+    _main_event_loop = None
+    for task in list(_active_background_tasks):
+        task.cancel()
+    _active_background_tasks.clear()
+
+
+# Initialize FastAPI App with Modern Lifespan Handler
+app = FastAPI(
+    title="Aero OS // High-Performance Multi-Agent System",
+    version="2.0.0",
+    lifespan=lifespan
+)
 
 # App State
 app_state: Dict[str, Any] = {
@@ -86,14 +110,35 @@ app_state: Dict[str, Any] = {
     "telemetry": {
         "backend": "FastAPI Async Engine + LangChain MCP Unified Architecture",
         "streaming": "Active Real-Time (SSE + WebSockets)",
-        "mcp_server": "Online (12 Registered Native MCP Tools)",
+        "mcp_server": f"Online ({len(default_mcp_client.list_tools())} Registered Native MCP Tools)",
         "memory_type": "LangChain InMemoryChatMessageHistory (All 6 Agents)"
     }
 }
 
-# Connected WebSockets and SSE Subscriber Queues
-connected_websockets: Set[WebSocket] = set()
-sse_subscribers: Set[asyncio.Queue] = set()
+def _safe_dispatch(coro):
+    """Safely schedules a coroutine whether called from an async task or a worker thread."""
+    global _main_event_loop
+    try:
+        loop = asyncio.get_running_loop()
+        if loop and not loop.is_closed() and loop.is_running():
+            loop.create_task(coro)
+            return
+    except RuntimeError:
+        pass
+
+    if _main_event_loop is not None:
+        try:
+            if not _main_event_loop.is_closed() and _main_event_loop.is_running():
+                asyncio.run_coroutine_threadsafe(coro, _main_event_loop)
+                return
+        except Exception:
+            pass
+
+    try:
+        coro.close()
+    except Exception:
+        pass
+
 
 def log_bus(agent: str, text: str):
     ts = datetime.now().strftime("%H:%M:%S")
@@ -101,8 +146,9 @@ def log_bus(agent: str, text: str):
     app_state["logs"].append(entry)
     if len(app_state["logs"]) > 60:
         app_state["logs"].pop(0)
-    # Broadcast log event to all subscribers
-    asyncio.create_task(broadcast_event({"type": "log", "text": entry}))
+    # Broadcast log event to all subscribers safely
+    _safe_dispatch(broadcast_event({"type": "log", "text": entry}))
+
 
 def set_agent_state(agent: str, status: str, task: str = "", color: Optional[str] = None):
     if agent in app_state["agents"]:
@@ -112,7 +158,7 @@ def set_agent_state(agent: str, status: str, task: str = "", color: Optional[str
             st["task"] = task[:60]
         if color:
             st["color"] = color
-        asyncio.create_task(broadcast_event({
+        _safe_dispatch(broadcast_event({
             "type": "agent_state",
             "agent": agent,
             "status": status,
@@ -162,19 +208,12 @@ async def orchestrate_directive_stream(prompt: str) -> AsyncGenerator[Dict[str, 
 
     framework = "Async Streaming + LangChain MCP"
 
-    # 1. Routing Decision
-    if any(k in p for k in ("write file", "code", "create file", "vs code", "vscode", "script", "refactor")):
-        target_agent = "NOVA"
-    elif any(k in p for k in ("powershell", "terminal", "command", "git", "audit", "security", "safe")):
-        target_agent = "SENTINEL"
-    elif any(k in p for k in ("search", "find", "google", "web", "youtube search", "screen", "inspect")):
-        target_agent = "PULSE"
-    elif any(k in p for k in ("spotify", "play", "pause", "volume", "desktop", "tab", "window")):
-        target_agent = "VIBE"
-    elif any(k in p for k in ("architecture", "design", "cto", "system", "evaluate")):
-        target_agent = "ATLAS"
-    else:
-        target_agent = "AERO"
+    # 1. Dynamic Brain Routing Decision (using Aero CEO Agent)
+    route_plan = await aero_agent.route_directive(prompt)
+    target_agent = route_plan.get("agent", "AERO")
+    action = route_plan.get("action", "")
+    target_path = route_plan.get("target", "")
+    query = route_plan.get("query", prompt)
 
     set_agent_state(target_agent, "STREAMING", f"Processing: {prompt[:35]}")
     app_state["active_stream_agent"] = target_agent
@@ -186,7 +225,7 @@ async def orchestrate_directive_stream(prompt: str) -> AsyncGenerator[Dict[str, 
         "message": f"Routed to {target_agent} ({framework})"
     }
 
-    # 2. Stream generation from the designated half of the network
+    # 2. Stream generation from the designated agent
     accumulated_tokens = []
     
     if target_agent == "AERO":
@@ -202,29 +241,25 @@ async def orchestrate_directive_stream(prompt: str) -> AsyncGenerator[Dict[str, 
             yield {"type": "token", "agent": "ATLAS", "token": token}
 
     elif target_agent == "VIBE":
-        action = "spotify" if "spotify" in p else ("volume_up" if "volume up" in p else "new_tab")
-        async for token in vibe_agent.execute_action(action, prompt):
+        async for token in vibe_agent.execute_action(action or "media", query or prompt):
             accumulated_tokens.append(token)
             app_state["agents"]["VIBE"]["tokens_generated"] += 1
             yield {"type": "token", "agent": "VIBE", "token": token}
 
     elif target_agent == "NOVA":
-        action = "write_file" if "write" in p else "code"
-        target_path = "aero_output.py" if "file" in p else ""
-        async for token in nova_agent.stream_task(prompt, action=action, target_path=target_path):
+        async for token in nova_agent.stream_task(prompt, action=action or "code", target_path=target_path):
             accumulated_tokens.append(token)
             app_state["agents"]["NOVA"]["tokens_generated"] += 1
             yield {"type": "token", "agent": "NOVA", "token": token}
 
     elif target_agent == "SENTINEL":
-        cmd = prompt.replace("run", "").replace("execute", "").strip() or "Get-Process"
-        async for token in sentinel_agent.stream_audit(cmd):
+        async for token in sentinel_agent.stream_audit(query or prompt):
             accumulated_tokens.append(token)
             app_state["agents"]["SENTINEL"]["tokens_generated"] += 1
             yield {"type": "token", "agent": "SENTINEL", "token": token}
 
     elif target_agent == "PULSE":
-        async for token in pulse_agent.stream_research(prompt):
+        async for token in pulse_agent.stream_research(query or prompt, action=action or "search"):
             accumulated_tokens.append(token)
             app_state["agents"]["PULSE"]["tokens_generated"] += 1
             yield {"type": "token", "agent": "PULSE", "token": token}
@@ -269,7 +304,9 @@ async def deploy_command(request: Request):
         async def _run():
             async for ev in orchestrate_directive_stream(cmd):
                 await broadcast_event(ev)
-        asyncio.create_task(_run())
+        task = asyncio.create_task(_run())
+        _active_background_tasks.add(task)
+        task.add_done_callback(_active_background_tasks.discard)
         return JSONResponse({"status": "streaming_started", "command": cmd})
     return JSONResponse({"status": "empty_command"}, status_code=400)
 
@@ -346,7 +383,6 @@ async def websocket_endpoint(websocket: WebSocket):
                 prompt = msg.get("prompt") or msg.get("command", "")
                 if prompt:
                     async for ev in orchestrate_directive_stream(prompt):
-                        await websocket.send_text(json.dumps(ev))
                         await broadcast_event(ev)
             elif action == "ping":
                 await websocket.send_text(json.dumps({"type": "pong", "time": time.time()}))

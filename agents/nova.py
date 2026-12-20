@@ -18,12 +18,14 @@ def run_nova(action: str, task_prompt: str, target_path: str = "", state_callbac
         if state_callback: state_callback("NOVA", "DONE", f"Wrote {os.path.basename(fp)}", "#00E676")
         return f"Wrote {fp}"
 
+    try:
+        from tools import execute_subagent_tool
+        res = execute_subagent_tool("NOVA", task_prompt)
+        if state_callback: state_callback("NOVA", "DONE", "Dispatched to VS Code", "#00E676")
+        return res
+    except Exception:
+        pass
+
     subprocess.Popen("code .", shell=True, creationflags=CREATE_NO_WINDOW)
-    time.sleep(1.5)
-    pyperclip.copy(task_prompt)
-    pyautogui.hotkey("ctrl", "shift", "i")
-    time.sleep(0.4)
-    pyautogui.hotkey("ctrl", "v")
-    pyautogui.press("enter")
-    if state_callback: state_callback("NOVA", "DONE", "Sent to VS Code", "#00E676")
-    return f"Dispatched to VS Code: {task_prompt}"
+    if state_callback: state_callback("NOVA", "DONE", "Opened VS Code", "#00E676")
+    return f"Opened VS Code for: {task_prompt}"

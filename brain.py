@@ -20,24 +20,38 @@ import requests
 
 from tools import (
     execute_spotify_tool, execute_youtube_tool, execute_ui_click_tool,
-    execute_os_tool, execute_subagent_tool,
+    execute_os_tool, execute_subagent_tool, capture_screen_b64, summarize_ui_context,
+    execute_screen_guide_tool, execute_app_tool, execute_file_tool,
+    execute_web_tool, execute_notes_tool, execute_timer_tool, execute_system_info_tool,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_FILE = os.path.join(BASE_DIR, ".env")
 COMMS_LOG_FILE = os.path.join(BASE_DIR, "aero_comms_history.log")
 GROQ_BASE = "https://api.groq.com/openai/v1"
+GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 # Preference order for tool-calling chat models. Only IDs that /models reports as
 # available for this key are ever used; unknown extra chat models are appended last.
 PREFERRED_CHAT_MODELS = (
     "llama-3.3-70b-versatile",
     "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
     "openai/gpt-oss-20b",
+    "qwen/qwen3-32b",
     "meta-llama/llama-4-scout-17b-16e-instruct",
     "meta-llama/llama-4-maverick-17b-128e-instruct",
     "llama-3.1-8b-instant",
-    "qwen/qwen3-32b",
+)
+GEMINI_CHAT_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-flash-latest",
+)
+GEMINI_VISION_MODELS = (
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-flash-latest",
 )
 NON_CHAT_MARKERS = ("whisper", "guard", "tts", "orpheus", "playai", "embed",
                     "safeguard", "compound", "prompt-guard")
@@ -45,6 +59,11 @@ PREFERRED_STT_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3", "distil-wh
 
 conversation_history: list[dict] = []
 _history_lock = threading.Lock()
+_history_gen = 0
+last_turn_traces: list[dict] = []
+_trace_lock = threading.Lock()
+_trace_callbacks: list = []
+_ORIG_EXECUTE_SUBAGENT = execute_subagent_tool
 
 
 # ----------------------------------------------------------------------------
@@ -60,6 +79,7 @@ def log_comms(speaker: str, text: str):
 
 
 _KEY_RE = re.compile(r"(gsk_[A-Za-z0-9_\-]{20,})")
+_GEMINI_KEY_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{20,})")
 
 
 def get_groq_key() -> str:
@@ -79,6 +99,56 @@ def get_groq_key() -> str:
     return ""
 
 
+def get_gemini_key() -> str:
+    """Read GEMINI_API_KEY from environment or .env without breaking tests."""
+    k = os.environ.get("GEMINI_API_KEY", "").strip().strip("\"'")
+    if k:
+        return k
+    if os.path.exists(ENV_FILE):
+        try:
+            with open(ENV_FILE, "r", encoding="utf-8-sig", errors="ignore") as f:
+                raw = f.read()
+            m_line = re.search(r"^\s*GEMINI_API_KEY\s*=\s*(.+?)\s*$", raw, re.M)
+            if m_line:
+                val = m_line.group(1).strip().strip("\"'")
+                if val:
+                    os.environ["GEMINI_API_KEY"] = val
+                    return val
+            m2 = _GEMINI_KEY_RE.search(raw)
+            if m2:
+                os.environ["GEMINI_API_KEY"] = m2.group(1)
+                return m2.group(1)
+        except Exception:
+            pass
+    return ""
+
+
+def reset_conversation() -> None:
+    """Clear persistent conversation history and turn traces for a new chat."""
+    global _history_gen
+    with _history_lock:
+        _history_gen += 1
+        conversation_history.clear()
+    with _trace_lock:
+        last_turn_traces.clear()
+    log_comms("SYSTEM", "Conversation history reset.")
+
+
+def register_trace_callback(fn) -> None:
+    """Register an optional callback(trace_dict) notified on each tool step."""
+    if not callable(fn):
+        return
+    with _trace_lock:
+        if fn not in _trace_callbacks:
+            _trace_callbacks.append(fn)
+
+
+def get_last_turn_traces() -> list[dict]:
+    """Return a copy of the tool execution traces from the most recent turn."""
+    with _trace_lock:
+        return [dict(t) for t in last_turn_traces]
+
+
 def save_groq_key(new_key: str):
     m = _KEY_RE.search(new_key.strip())
     if not m:
@@ -89,7 +159,11 @@ def save_groq_key(new_key: str):
     if os.path.exists(ENV_FILE):
         try:
             with open(ENV_FILE, "r", encoding="utf-8-sig", errors="ignore") as f:
-                lines = [l.rstrip("\r\n") for l in f if not l.strip().startswith("GROQ_API_KEY")]
+                lines = [
+                    l.rstrip("\r\n")
+                    for l in f
+                    if not l.strip().startswith("GROQ_API_KEY") and not _KEY_RE.fullmatch(l.strip())
+                ]
         except Exception:
             lines = []
     lines.append(f"GROQ_API_KEY={clean}")
@@ -109,68 +183,149 @@ class ModelRegistry:
         self._all: list[str] = []
         self._fetched = 0.0
         self._banned: dict[str, float] = {}
-        self.active_model = ""
+        self._active_model = ""
+
+    @property
+    def active_model(self) -> str:
+        with self._lock:
+            return self._active_model
+
+    @active_model.setter
+    def active_model(self, value: str) -> None:
+        with self._lock:
+            self._active_model = str(value or "")
 
     def invalidate(self):
-        self._fetched = 0.0
+        with self._lock:
+            self._fetched = 0.0
 
     def refresh(self, key: str, force: bool = False):
         with self._lock:
             if not force and self._all and time.time() - self._fetched < self.TTL:
                 return
-            try:
-                r = requests.get(f"{GROQ_BASE}/models",
-                                 headers={"Authorization": f"Bearer {key}"}, timeout=4)
-                if r.status_code == 200:
-                    ids = []
-                    for m in r.json().get("data", []):
-                        if m.get("active") is False:
-                            continue
-                        ids.append(str(m.get("id", "")))
-                    self._all = [i for i in ids if i]
+        try:
+            r = requests.get(f"{GROQ_BASE}/models",
+                             headers={"Authorization": f"Bearer {key}"}, timeout=4)
+            if r.status_code == 200:
+                ids = []
+                for m in r.json().get("data", []):
+                    if m.get("active") is False:
+                        continue
+                    ids.append(str(m.get("id", "")))
+                clean_ids = [i for i in ids if i]
+                with self._lock:
+                    self._all = clean_ids
                     self._fetched = time.time()
-                    log_comms("GROQ_MODELS", f"{len(self._all)} models visible to this key")
-                else:
-                    log_comms("GROQ_WARN", f"/models -> HTTP {r.status_code}: {r.text[:100]}")
-            except Exception as e:
-                log_comms("GROQ_WARN", f"/models failed: {e}")
+                log_comms("GROQ_MODELS", f"{len(clean_ids)} models visible to this key")
+            else:
+                log_comms("GROQ_WARN", f"/models -> HTTP {r.status_code}: {r.text[:100]}")
+        except Exception as e:
+            log_comms("GROQ_WARN", f"/models failed: {e}")
 
     def ban(self, model: str, seconds: float):
-        self._banned[model] = time.time() + seconds
+        with self._lock:
+            self._banned[model] = time.time() + seconds
         log_comms("GROQ_BAN", f"{model} sidelined for {int(seconds)}s")
 
     def _usable(self, model: str) -> bool:
-        return self._banned.get(model, 0) <= time.time()
+        with self._lock:
+            return self._banned.get(model, 0) <= time.time()
 
     def chat_models(self, key: str) -> list[str]:
         self.refresh(key)
-        if self._all:
-            avail = [m for m in self._all if not any(x in m.lower() for x in NON_CHAT_MARKERS)]
-            ranked = [m for m in PREFERRED_CHAT_MODELS if m in avail]
-            extras = [m for m in avail if m not in ranked][:2]
-            order = ranked + extras
-        else:
-            order = list(PREFERRED_CHAT_MODELS)  # listing failed: best effort
-        usable = [m for m in order if self._usable(m)]
-        return usable or order[:1]
+        with self._lock:
+            if self._all:
+                avail = [m for m in self._all if not any(x in m.lower() for x in NON_CHAT_MARKERS)]
+                ranked = [m for m in PREFERRED_CHAT_MODELS if m in avail]
+                extras = [m for m in avail if m not in ranked][:2]
+                order = ranked + extras
+            else:
+                order = list(PREFERRED_CHAT_MODELS)  # listing failed: best effort
+            usable = [m for m in order if self._banned.get(m, 0) <= time.time()]
+            return usable or order[:1]
+
+    def stt_candidates(self, key: str) -> list[str]:
+        if key:
+            self.refresh(key)
+        with self._lock:
+            now = time.time()
+            if self._all:
+                ranked = [m for m in PREFERRED_STT_MODELS if m in self._all]
+                extras = [m for m in self._all if "whisper" in m.lower() and m not in ranked]
+                order = ranked + extras
+            else:
+                order = list(PREFERRED_STT_MODELS)
+            usable = [m for m in order if self._banned.get(m, 0) <= now]
+            return usable or order[:1]
 
     def stt_model(self, key: str) -> str:
+        cands = self.stt_candidates(key)
+        return cands[0] if cands else PREFERRED_STT_MODELS[0]
+
+    def report_stt_result(self, model: str, status_code: int, retry_after: float = 30.0) -> None:
+        if not model:
+            return
+        if status_code == 200:
+            with self._lock:
+                self._banned.pop(model, None)
+            return
+        if status_code in (404, 403):
+            self.ban(model, 3600)
+            self.invalidate()
+        elif status_code == 429:
+            try:
+                wait = float(retry_after or 30.0)
+            except Exception:
+                wait = 30.0
+            self.ban(model, min(max(wait, 5.0), 180.0))
+        elif status_code >= 500:
+            self.ban(model, 20.0)
+
+    def vision_models(self, key: str) -> list[str]:
+        if not key:
+            return []
         self.refresh(key)
-        for m in PREFERRED_STT_MODELS:
-            if (not self._all or m in self._all) and self._usable(m):
-                return m
-        return PREFERRED_STT_MODELS[0]
+        with self._lock:
+            now = time.time()
+            if self._all:
+                known = [m for m in VISION_MODELS if m in self._all and self._banned.get(m, 0) <= now]
+                extra = [
+                    m for m in self._all
+                    if ("vision" in m.lower() or "llama-4" in m.lower())
+                    and m not in known
+                    and self._banned.get(m, 0) <= now
+                ]
+                return known + extra
+            # /models failed: skip blind Groq 404 probes when Gemini vision is available
+            if get_gemini_key():
+                return []
+            return [m for m in VISION_MODELS if self._banned.get(m, 0) <= now]
 
 
 MODELS = ModelRegistry()
 
 
 def get_active_model_label() -> str:
-    return f"GROQ // {MODELS.active_model.split('/')[-1].upper()}" if MODELS.active_model else "GROQ // AUTO"
+    m = MODELS.active_model
+    if not m:
+        return "GROQ // AUTO"
+    short = m.split("/")[-1].upper()
+    prefix = "GEMINI" if "gemini" in m.lower() else "GROQ"
+    return f"{prefix} // {short}"
 
 
 def pick_stt_model() -> str:
     return MODELS.stt_model(get_groq_key())
+
+
+def stt_candidates(key: str = "") -> list[str]:
+    """Return ordered list of usable Groq Whisper STT models for failover rotation."""
+    return MODELS.stt_candidates(key or get_groq_key())
+
+
+def report_stt_result(model: str, status_code: int, retry_after: float = 30.0) -> None:
+    """Record an STT HTTP status code so rate-limited/dead models rotate cleanly."""
+    MODELS.report_stt_result(model, status_code, retry_after)
 
 
 # ----------------------------------------------------------------------------
@@ -207,37 +362,143 @@ TOOLS = [
         }, "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "os_control",
-        "description": "Browser tabs, virtual desktops, window switching, volume, brightness.",
+        "description": "Browser tabs, virtual desktops, window switching, arranging/snapping windows side-by-side, volume, brightness.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["new_tab", "close_tab", "next_tab", "prev_tab", "next_desktop",
-                                                  "prev_desktop", "switch_window", "volume_up", "volume_down",
-                                                  "volume_mute", "brightness_up", "brightness_down"]},
-            "value": {"type": "string", "description": "Window name for switch_window, URL for new_tab, or brightness 0-100."},
+                                                  "prev_desktop", "switch_window", "arrange_windows",
+                                                  "volume_up", "volume_down", "volume_mute",
+                                                  "brightness_up", "brightness_down"]},
+            "value": {"type": "string", "description": "Window name for switch_window, layout for arrange_windows (split, left_right, three_pane, tile, cascade), URL for new_tab, or brightness 0-100."},
         }, "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "subagent",
-        "description": "NOVA opens VS Code; SENTINEL runs a PowerShell command. Only on explicit request.",
+        "description": "NOVA / ANTIGRAVITY controls VS Code Antigravity extension & self-healing; SENTINEL runs PowerShell; GEMINI_NEON consults Gemini Neon web/model. Only on explicit request.",
         "parameters": {"type": "object", "properties": {
-            "department": {"type": "string", "enum": ["NOVA", "SENTINEL"]},
+            "department": {"type": "string", "enum": ["NOVA", "SENTINEL", "ANTIGRAVITY", "GEMINI_NEON"]},
             "command": {"type": "string"},
         }, "required": ["department", "command"]}}},
+    {"type": "function", "function": {
+        "name": "screen_vision",
+        "description": "Inspect Devang's current screen to answer what is visible, read text/errors, or explain what an open video or app shows.",
+        "parameters": {"type": "object", "properties": {
+            "question": {"type": "string", "description": "What Devang wants to know about the screen."},
+        }, "required": ["question"]}}},
+    {"type": "function", "function": {
+        "name": "screen_guide",
+        "description": "Draw a glowing floating pointer beam, bounding highlight, and step card on a UI button or control without clicking it, or clear the guide.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["point", "clear"]},
+            "target_text": {"type": "string", "description": "Visible label of the UI control to highlight."},
+            "instruction": {"type": "string", "description": "Short step instruction to show in the floating card."},
+            "step_label": {"type": "string", "description": "Step badge like 'STEP 1' or 'EXPORT'."},
+            "ordinal": {"type": "string", "enum": ORDINALS},
+        }, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "app_control",
+        "description": "Launch any desktop app, type text into an app, press a hotkey (e.g. ctrl+n, ctrl+s), take a screenshot, or lock the laptop.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["launch", "type", "hotkey", "screenshot", "lock"]},
+            "target": {"type": "string", "description": "App name to launch/focus, or hotkey string like 'ctrl+n'."},
+            "text": {"type": "string", "description": "Text to type when action is 'type'."},
+        }, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "file_search",
+        "description": "Search Desktop, Documents, Downloads, Pictures, or workspace for files/folders, and optionally open or reveal them.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["find", "open", "reveal"]},
+            "query": {"type": "string", "description": "Filename or keywords to search for."},
+            "ordinal": {"type": "string", "enum": ORDINALS},
+        }, "required": ["action", "query"]}}},
+    {"type": "function", "function": {
+        "name": "web_action",
+        "description": "Open a specific website URL, search Google in Brave, or draft an email.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["open_url", "google_search", "draft_email"]},
+            "query": {"type": "string", "description": "Website URL or Google search query."},
+            "to": {"type": "string", "description": "Recipient email for draft_email."},
+            "subject": {"type": "string", "description": "Email subject."},
+            "body": {"type": "string", "description": "Email body."},
+        }, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "notes",
+        "description": "Save, list, read, delete, or clear quick persistent notes.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["add", "list", "read", "delete", "clear"]},
+            "content": {"type": "string", "description": "Note text when action is 'add'."},
+            "index": {"type": "integer", "description": "1-based note index to delete (0 = latest)."},
+        }, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "timer",
+        "description": "Set, list, or cancel talking countdown timers.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["set", "list", "cancel"]},
+            "duration_text": {"type": "string", "description": "Human duration like '5 minutes' or '30 seconds'."},
+            "seconds": {"type": "integer", "description": "Duration in seconds if numeric."},
+            "label": {"type": "string", "description": "Timer label such as 'tea' or 'stretch'."},
+        }, "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "system_info",
+        "description": "Check current time, date, battery level, or active foreground window.",
+        "parameters": {"type": "object", "properties": {
+            "topic": {"type": "string", "enum": ["all", "time", "date", "battery", "window"]},
+        }, "required": ["topic"]}}},
+    {"type": "function", "function": {
+        "name": "skydive_act",
+        "description": "Run Skydive visual desktop agent for complex multi-step GUI workflows across any app (PDFs, forms, multi-app tasks) where specialized tools don't apply.",
+        "parameters": {"type": "object", "properties": {
+            "goal": {"type": "string", "description": "Clear end-to-end visual desktop goal to accomplish."},
+            "max_steps": {"type": "integer", "description": "Maximum visual steps (default 12)."},
+        }, "required": ["goal"]}}},
 ]
 
 SYSTEM_PROMPT = (
     "You are AERO, Devang's real-time voice AI executive and Windows 11 computer-use agent. "
-    "Reply in one or two short, natural spoken sentences (no markdown, no lists). "
-    "Call a tool ONLY when Devang explicitly asks you to perform an action on the computer "
-    "(play music, open/search/play a video, click something, switch tabs/windows, change volume, "
-    "run code). Greetings, small talk, questions, explanations and discussion of bugs or earlier "
-    "events are answered in plain text with NO tool call. "
+    "Reply in one or two short, natural spoken sentences (no markdown, no lists, no meta notes). "
+    "Call a tool ONLY when Devang asks you to perform a computer action (music, video, clicking, pointing "
+    "with screen_guide, reading the screen with screen_vision, launching/typing in apps, searching files, "
+    "web search/URLs/email drafts, timers, notes, battery/time, screenshots, lock screen, tabs/windows/volume/code, "
+    "or skydive_act for complex visual multi-app desktop tasks). "
+    "For multi-step actions (such as opening an app and typing into it), invoke all required tools "
+    "in order in one turn so they execute cleanly in sequence. Greetings, small talk, questions, explanations and "
+    "discussion of bugs or earlier events are answered in plain text with NO tool call. "
     "Never invent tool arguments: if the request is ambiguous, ask one short clarifying question instead."
 )
 
 
 # ----------------------------------------------------------------------------
-# LLM call with failover
+# LLM call with failover + spoken reply sanitization
 # ----------------------------------------------------------------------------
-_THINK_RE = re.compile(r"<think>.*?</think>", re.S)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+_THINK_UNCLOSED_RE = re.compile(r"<think>.*$", re.S | re.I)
+_NOTE_PAREN_RE = re.compile(r"\(\s*note\s*:[^)]*\)", re.S | re.I)
+_NOTE_BRACKET_RE = re.compile(r"\[\s*note\s*:[^\]]*\]", re.S | re.I)
+_NOTE_TRAILING_RE = re.compile(r"(?:\(|\[)\s*note\s*:.*$", re.S | re.I)
+_MD_BULLET_RE = re.compile(r"(?m)^\s*(?:[-*•+]|\#{1,6})\s+")
+
+
+def _sanitize_spoken_reply(text: str) -> str:
+    """Strip reasoning tags, (Note: ...) meta-comments, markdown bullets/stars, and Unicode spaces."""
+    if not text:
+        return ""
+    s = str(text)
+    s = _THINK_RE.sub("", s)
+    s = _THINK_UNCLOSED_RE.sub("", s)
+    s = _NOTE_PAREN_RE.sub("", s)
+    s = _NOTE_BRACKET_RE.sub("", s)
+    s = _NOTE_TRAILING_RE.sub("", s)
+    s = (
+        s.replace("\u202f", " ")
+        .replace("\u00a0", " ")
+        .replace("\u2011", "-")
+        .replace("\u200b", "")
+        .replace("\u200c", "")
+        .replace("\u200d", "")
+        .replace("\ufeff", "")
+    )
+    s = _MD_BULLET_RE.sub("", s)
+    s = s.replace("*", "").replace("`", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def _post_chat(model: str, messages: list, key: str, use_tools: bool):
@@ -257,37 +518,180 @@ def _error_code(resp) -> str:
         return ""
 
 
-def llm_turn(messages: list, key: str) -> dict:
-    """Returns {content, tool_calls, model, ms, error}. Never raises."""
-    t0 = time.time()
+_UNSUPPORTED_GEMINI_SCHEMA_KEYS = frozenset({
+    "additionalProperties", "default", "$schema", "title", "$id", "examples",
+})
+
+
+def _clean_gemini_schema(schema):
+    """Recursively strip unsupported JSON Schema fields and normalize types for Gemini."""
+    if isinstance(schema, list):
+        return [_clean_gemini_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+
+    out: dict = {}
+    for k, v in schema.items():
+        if k in _UNSUPPORTED_GEMINI_SCHEMA_KEYS:
+            continue
+        if k in ("anyOf", "oneOf") and isinstance(v, list):
+            non_null = [b for b in v if not (isinstance(b, dict) and b.get("type") == "null")]
+            if len(non_null) == 1 and isinstance(non_null[0], dict):
+                merged = _clean_gemini_schema(non_null[0])
+                if isinstance(merged, dict):
+                    out.update(merged)
+                if len(non_null) < len(v):
+                    out["nullable"] = True
+                continue
+            out[k] = [_clean_gemini_schema(b) for b in non_null]
+            continue
+        if k == "type" and isinstance(v, list):
+            non_null = [t for t in v if t != "null"]
+            out["type"] = str(non_null[0]) if non_null else "string"
+            if "null" in v:
+                out["nullable"] = True
+            continue
+        if k == "properties" and isinstance(v, dict):
+            out["properties"] = {pk: _clean_gemini_schema(pv) for pk, pv in v.items()}
+            continue
+        if k == "items":
+            out["items"] = _clean_gemini_schema(v)
+            continue
+        out[k] = _clean_gemini_schema(v)
+
+    if out.get("type") == "array" and "items" not in out:
+        out["items"] = {"type": "string"}
+    if "required" in out and isinstance(out["required"], list) and isinstance(out.get("properties"), dict):
+        props = out["properties"]
+        out["required"] = [r for r in out["required"] if r in props]
+    return out
+
+
+def _tools_to_gemini_decls() -> list[dict]:
+    decls: list[dict] = []
+    for item in TOOLS:
+        fn = item.get("function") or {}
+        if not fn.get("name"):
+            continue
+        decl = {"name": fn["name"], "description": fn.get("description", "")}
+        if fn.get("parameters"):
+            decl["parameters"] = _clean_gemini_schema(fn["parameters"])
+        decls.append(decl)
+    return decls
+
+
+def _gemini_generation_config(model: str, max_tokens: int = 1024, temperature: float = 0.3) -> dict:
+    """Build Gemini generationConfig with low-latency thinkingConfig and output headroom."""
+    m = (model or "").lower()
+    cfg: dict = {"temperature": temperature}
+    if "gemini-3.8" in m or "gemini-4" in m:
+        cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+        cfg["maxOutputTokens"] = max(1024, max_tokens + 2048)
+    elif "gemini-3." in m:
+        cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+        cfg["maxOutputTokens"] = max(1024, max_tokens + 512)
+    elif "gemini-2.5" in m or "flash-latest" in m:
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        cfg["maxOutputTokens"] = max(1024, max_tokens)
+    else:
+        cfg["maxOutputTokens"] = max(1024, max_tokens)
+    return cfg
+
+
+def _post_gemini_generate(url: str, headers: dict, payload: dict, timeout: int = 12):
+    r = requests.post(url, headers=headers, json=payload, timeout=timeout)
+    if r.status_code == 400 and "thinkingConfig" in payload.get("generationConfig", {}):
+        retry_payload = {
+            **payload,
+            "generationConfig": {k: v for k, v in payload["generationConfig"].items() if k != "thinkingConfig"},
+        }
+        r = requests.post(url, headers=headers, json=retry_payload, timeout=timeout)
+    return r
+
+
+def _messages_to_gemini(messages: list) -> tuple[str, list[dict]]:
+    sys_parts: list[str] = []
+    contents: list[dict] = []
+    for m in messages:
+        role = m.get("role", "user")
+        txt = str(m.get("content") or "")
+        if role == "system":
+            if txt.strip():
+                sys_parts.append(txt.strip())
+            continue
+        g_role = "model" if role == "assistant" else "user"
+        contents.append({"role": g_role, "parts": [{"text": txt or " "}]})
+    if not contents:
+        contents.append({"role": "user", "parts": [{"text": "Hello"}]})
+    return "\n\n".join(sys_parts), contents
+
+
+def _gemini_llm_turn(messages: list, gemini_key: str, t0: float) -> tuple[dict | None, str]:
+    sys_text, contents = _messages_to_gemini(messages)
+    decls = _tools_to_gemini_decls()
+    headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
     last_err = ""
     for use_tools in (True, False):
-        for model in MODELS.chat_models(key):
+        for model in GEMINI_CHAT_MODELS:
+            if not MODELS._usable(model):
+                continue
+            payload: dict = {
+                "contents": contents,
+                "generationConfig": _gemini_generation_config(model, max_tokens=1024, temperature=0.3),
+            }
+            if sys_text:
+                payload["systemInstruction"] = {"parts": [{"text": sys_text}]}
+            if use_tools and decls:
+                payload["tools"] = [{"functionDeclarations": decls}]
             try:
-                r = _post_chat(model, messages, key, use_tools)
+                r = _post_gemini_generate(
+                    f"{GEMINI_BASE}/models/{model}:generateContent",
+                    headers,
+                    payload,
+                    timeout=12,
+                )
             except Exception as e:
                 last_err = f"{type(e).__name__}: {e}"
-                log_comms("GROQ_ERR", f"{model}: {last_err}")
+                log_comms("GEMINI_ERR", f"{model}: {last_err}")
                 continue
 
             if r.status_code == 200:
                 try:
-                    msg = r.json()["choices"][0]["message"]
+                    parts = r.json()["candidates"][0]["content"].get("parts", [])
                 except Exception as e:
-                    last_err = f"bad response shape: {e}"
+                    last_err = f"bad gemini response shape: {e}"
                     continue
+                text_parts: list[str] = []
+                tool_calls: list[dict] = []
+                for idx, part in enumerate(parts):
+                    if not isinstance(part, dict) or part.get("thought"):
+                        continue
+                    fc = part.get("functionCall") or part.get("function_call")
+                    if isinstance(fc, dict) and fc.get("name"):
+                        tool_calls.append({
+                            "id": f"gem_{idx}",
+                            "type": "function",
+                            "function": {
+                                "name": str(fc["name"]),
+                                "arguments": json.dumps(fc.get("args") or {}),
+                            },
+                        })
+                    elif isinstance(part.get("text"), str) and part["text"]:
+                        text_parts.append(part["text"])
                 MODELS.active_model = model
-                content = _THINK_RE.sub("", msg.get("content") or "").strip()
-                return {"content": content, "tool_calls": msg.get("tool_calls") or [],
-                        "model": model, "ms": int((time.time() - t0) * 1000), "error": ""}
+                content = _sanitize_spoken_reply(" ".join(text_parts))
+                return {
+                    "content": content,
+                    "tool_calls": tool_calls,
+                    "model": model,
+                    "ms": int((time.time() - t0) * 1000),
+                    "error": "",
+                }, ""
 
-            code = _error_code(r)
-            last_err = f"HTTP {r.status_code} {code}: {r.text[:100]}"
-            log_comms("GROQ_WARN", f"{model}: {last_err}")
-            if r.status_code in (404, 403) or code in ("model_not_found", "model_decommissioned",
-                                                       "model_terms_required"):
+            last_err = f"Gemini HTTP {r.status_code}: {r.text[:100]}"
+            log_comms("GEMINI_WARN", f"{model}: {last_err}")
+            if r.status_code in (404, 403):
                 MODELS.ban(model, 3600)
-                MODELS.invalidate()
             elif r.status_code == 429:
                 try:
                     wait = float(r.headers.get("retry-after", 30))
@@ -295,10 +699,170 @@ def llm_turn(messages: list, key: str) -> dict:
                     wait = 30
                 MODELS.ban(model, min(max(wait, 5), 120))
             elif r.status_code == 401:
-                return {"content": "", "tool_calls": [], "model": "",
-                        "ms": int((time.time() - t0) * 1000), "error": last_err}
-            # 400 (e.g. tool_use_failed) and 5xx: fall through to the next model, then plain chat
+                return None, last_err
+    return None, last_err
+
+
+def llm_turn(messages: list, key: str) -> dict:
+    """Returns {content, tool_calls, model, ms, error}. Never raises."""
+    t0 = time.time()
+    last_err = ""
+    groq_auth_failed = False
+    if key:
+        for use_tools in (True, False):
+            if groq_auth_failed:
+                break
+            for model in MODELS.chat_models(key):
+                try:
+                    r = _post_chat(model, messages, key, use_tools)
+                except Exception as e:
+                    last_err = f"{type(e).__name__}: {e}"
+                    log_comms("GROQ_ERR", f"{model}: {last_err}")
+                    continue
+
+                if r.status_code == 200:
+                    try:
+                        msg = r.json()["choices"][0]["message"]
+                    except Exception as e:
+                        last_err = f"bad response shape: {e}"
+                        continue
+                    MODELS.active_model = model
+                    content = _sanitize_spoken_reply(msg.get("content") or "")
+                    return {"content": content, "tool_calls": msg.get("tool_calls") or [],
+                            "model": model, "ms": int((time.time() - t0) * 1000), "error": ""}
+
+                code = _error_code(r)
+                last_err = f"HTTP {r.status_code} {code}: {r.text[:100]}"
+                log_comms("GROQ_WARN", f"{model}: {last_err}")
+                if r.status_code in (404, 403) or code in ("model_not_found", "model_decommissioned",
+                                                           "model_terms_required"):
+                    MODELS.ban(model, 3600)
+                    MODELS.invalidate()
+                elif r.status_code == 429:
+                    try:
+                        wait = float(r.headers.get("retry-after", 30))
+                    except Exception:
+                        wait = 30
+                    MODELS.ban(model, min(max(wait, 5), 120))
+                elif r.status_code == 401:
+                    groq_auth_failed = True
+                    break
+                # 400 (e.g. tool_use_failed) and 5xx: fall through to the next model, then plain chat
+
+    gem_key = get_gemini_key()
+    if gem_key:
+        gem_res, gem_err = _gemini_llm_turn(messages, gem_key, t0)
+        if gem_res is not None:
+            return gem_res
+        last_err = gem_err or last_err
+
+    MODELS.active_model = ""
     return {"content": "", "tool_calls": [], "model": "", "ms": int((time.time() - t0) * 1000), "error": last_err}
+
+
+VISION_MODELS = (
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct",
+)
+
+
+def _pick_vision_models(key: str) -> list[str]:
+    return MODELS.vision_models(key)
+
+
+def _gemini_vision_answer(prompt: str, b64_jpeg: str, gemini_key: str) -> str:
+    headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
+    for model in GEMINI_VISION_MODELS:
+        if not MODELS._usable(model):
+            continue
+        payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": prompt},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": b64_jpeg}},
+                ],
+            }],
+            "generationConfig": _gemini_generation_config(model, max_tokens=600, temperature=0.2),
+        }
+        try:
+            r = _post_gemini_generate(
+                f"{GEMINI_BASE}/models/{model}:generateContent",
+                headers,
+                payload,
+                timeout=14,
+            )
+            if r.status_code == 200:
+                parts = r.json()["candidates"][0]["content"].get("parts", [])
+                texts = [p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")]
+                txt = _sanitize_spoken_reply(" ".join(texts))
+                if txt:
+                    return txt
+            else:
+                log_comms("VISION_WARN", f"{model}: HTTP {r.status_code}: {r.text[:100]}")
+                if r.status_code in (404, 403):
+                    MODELS.ban(model, 3600)
+                elif r.status_code == 429:
+                    MODELS.ban(model, 45)
+        except Exception as e:
+            log_comms("VISION_ERR", f"{model}: {type(e).__name__}: {e}")
+    return ""
+
+
+def vision_answer(question: str, b64_jpeg: str, ui_context: str, key: str = "") -> str:
+    """Answer a question about the current screen using Groq or Gemini multimodal vision."""
+    groq_key = (key or get_groq_key()).strip()
+    gemini_key = get_gemini_key()
+    if not groq_key and not gemini_key:
+        return "I need a valid Groq or Gemini key to inspect the screen, sir."
+    prompt = (
+        "You are AERO answering Devang about his live Windows 11 screen in 1 or 2 crisp spoken sentences "
+        "(no markdown, no bullet lists). Be specific and accurate.\n"
+    )
+    if ui_context:
+        prompt += f"Accessibility context:\n{ui_context}\n"
+    prompt += f"User question: {question or 'What is on my screen right now?'}"
+
+    # Try Groq vision ONLY if /models actually exposes a vision model (avoid guaranteed 404s)
+    if groq_key:
+        vis_models = _pick_vision_models(groq_key)
+        if vis_models:
+            messages = [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"}},
+                ],
+            }]
+            for model in vis_models:
+                try:
+                    r = requests.post(
+                        f"{GROQ_BASE}/chat/completions",
+                        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                        json={"model": model, "messages": messages, "temperature": 0.2, "max_tokens": 220},
+                        timeout=14,
+                    )
+                    if r.status_code == 200:
+                        txt = _sanitize_spoken_reply(r.json()["choices"][0]["message"].get("content") or "")
+                        if txt:
+                            return txt
+                    code = _error_code(r)
+                    last_err = f"HTTP {r.status_code} {code}: {r.text[:100]}"
+                    log_comms("VISION_WARN", f"{model}: {last_err}")
+                    if r.status_code in (404, 403) or code in ("model_not_found", "model_decommissioned", "model_terms_required"):
+                        MODELS.ban(model, 3600)
+                        MODELS.invalidate()
+                    elif r.status_code == 429:
+                        MODELS.ban(model, 45)
+                except Exception as e:
+                    log_comms("VISION_ERR", f"{model}: {type(e).__name__}: {e}")
+
+    if gemini_key:
+        txt = _gemini_vision_answer(prompt, b64_jpeg, gemini_key)
+        if txt:
+            return txt
+
+    return "I captured the screen but my vision model couldn't respond right now, sir."
 
 
 # ----------------------------------------------------------------------------
@@ -317,7 +881,7 @@ def _parse_args(call: dict) -> dict:
         return {}
 
 
-def _run_tool(name: str, a: dict) -> tuple[str, str, str]:
+def _run_tool(name: str, a: dict, key: str = "", stop_event=None, status_cb=None) -> tuple[str, str, str]:
     """Returns (dept, description, spoken_result). Raises ValueError on invalid arguments."""
     ordinal = _s(a.get("ordinal"))
     if name == "spotify":
@@ -338,32 +902,143 @@ def _run_tool(name: str, a: dict) -> tuple[str, str, str]:
             execute_youtube_tool(act, _s(a.get("query")), ordinal, _s(a.get("title")))
     if name == "ui_click":
         act = _s(a.get("action")) or "click"
-        if act == "click" and not _s(a.get("text")):
-            raise ValueError("click needs target text")
-        return "PULSE", f"ui: {act} {_s(a.get('text'))}".strip(), \
-            execute_ui_click_tool(_s(a.get("text")), ordinal, act)
+        if act not in ("click", "scroll_down", "scroll_up"):
+            raise ValueError("bad ui_click action")
+        tgt_txt = _s(a.get("text"))
+        if act == "click" and not (tgt_txt or ordinal):
+            raise ValueError("click needs target text or ordinal")
+        return "PULSE", f"ui: {act} {tgt_txt or ordinal}".strip(), \
+            execute_ui_click_tool(tgt_txt, ordinal, act)
     if name == "os_control":
         act = _s(a.get("action"))
         if not act:
             raise ValueError("os action missing")
-        return "VIBE", f"os: {act}", execute_os_tool(act, _s(a.get("value")))
+        val = _s(a.get("value"))
+        if act == "arrange_windows":
+            return "VIBE", f"os: arrange_windows {val}".strip(), execute_os_tool("arrange_windows", val)
+        return "VIBE", f"os: {act}", execute_os_tool(act, val)
     if name == "subagent":
         dept = _s(a.get("department")).upper()
-        if dept not in ("NOVA", "SENTINEL") or not _s(a.get("command")):
+        cmd = _s(a.get("command"))
+        if dept not in ("NOVA", "SENTINEL", "ANTIGRAVITY", "GEMINI_NEON") or not cmd:
             raise ValueError("bad subagent call")
-        return dept, f"{dept.lower()}: {_s(a.get('command'))[:40]}", execute_subagent_tool(dept, _s(a.get("command")))
+        log_comms("SUBAGENT", f"{dept}: {cmd}")
+        import tools as _tools
+        fn = execute_subagent_tool if execute_subagent_tool is not _ORIG_EXECUTE_SUBAGENT else _tools.execute_subagent_tool
+        return dept, f"{dept.lower()}: {cmd[:40]}", fn(dept, cmd)
+    if name == "screen_vision":
+        q = _s(a.get("question")) or "What is on my screen?"
+        b64, _, _ = capture_screen_b64()
+        ui_ctx = summarize_ui_context()
+        return "PULSE", f"vision: {q[:38]}", vision_answer(q, b64, ui_ctx, key or get_groq_key())
+    if name == "screen_guide":
+        act = (_s(a.get("action")) or "point").lower()
+        if act not in ("point", "clear"):
+            raise ValueError("bad screen_guide action")
+        if act == "point" and not _s(a.get("target_text")):
+            raise ValueError("screen_guide point needs target_text")
+        return "PULSE", f"guide: {_s(a.get('target_text')) or act}", \
+            execute_screen_guide_tool(_s(a.get("target_text")), _s(a.get("instruction")),
+                                      _s(a.get("step_label")) or "STEP 1", ordinal, act)
+    if name == "app_control":
+        act = _s(a.get("action")).lower()
+        tgt, txt = _s(a.get("target")), _s(a.get("text"))
+        if act not in ("launch", "type", "hotkey", "screenshot", "lock"):
+            raise ValueError("bad app_control action")
+        if act == "launch" and not tgt:
+            raise ValueError("launch needs target app")
+        if act == "type" and not txt:
+            raise ValueError("type needs text")
+        if act == "hotkey" and not (tgt or txt):
+            raise ValueError("hotkey needs keys")
+        return "VIBE", f"app: {act} {tgt}".strip(), execute_app_tool(act, tgt, txt)
+    if name == "file_search":
+        act = (_s(a.get("action")) or "find").lower()
+        q = _s(a.get("query"))
+        if act not in ("find", "open", "reveal") or not q:
+            raise ValueError("bad file_search args")
+        return "SENTINEL", f"file: {act} {q[:32]}", execute_file_tool(act, q, ordinal)
+    if name == "web_action":
+        act = _s(a.get("action")).lower()
+        if act not in ("open_url", "google_search", "draft_email"):
+            raise ValueError("bad web_action")
+        q = _s(a.get("query"))
+        if act in ("open_url", "google_search") and not q:
+            raise ValueError("web_action needs query")
+        return "PULSE", f"web: {act} {q[:32]}".strip(), \
+            execute_web_tool(act, q, _s(a.get("to")), _s(a.get("subject")), _s(a.get("body")))
+    if name == "notes":
+        act = (_s(a.get("action")) or "list").lower()
+        if act not in ("add", "list", "read", "delete", "clear"):
+            raise ValueError("bad notes action")
+        try:
+            idx = int(a.get("index") or 0)
+        except Exception:
+            idx = 0
+        return "ATLAS", f"notes: {act}", execute_notes_tool(act, _s(a.get("content")), idx)
+    if name == "timer":
+        act = (_s(a.get("action")) or "set").lower()
+        if act not in ("set", "list", "cancel"):
+            raise ValueError("bad timer action")
+        try:
+            secs = int(a.get("seconds") or 0)
+        except Exception:
+            secs = 0
+        return "AERO", f"timer: {act}", execute_timer_tool(act, _s(a.get("label")), secs, _s(a.get("duration_text")))
+    if name == "system_info":
+        topic = (_s(a.get("topic")) or "all").lower()
+        return "SENTINEL", f"info: {topic}", execute_system_info_tool(topic)
+    if name == "skydive_act":
+        goal = _s(a.get("goal"))
+        if not goal:
+            raise ValueError("skydive_act needs a goal")
+        try:
+            steps = int(a.get("max_steps") or 12)
+        except Exception:
+            steps = 12
+        steps = max(1, min(25, steps))
+        import computer_use
+        return "PULSE", f"skydive: {goal[:36]}", computer_use.execute_skydive_task(
+            goal=goal,
+            key_gemini=get_gemini_key(),
+            max_steps=steps,
+            stop_event=stop_event,
+            status_cb=status_cb,
+        )
     raise ValueError(f"unknown tool {name}")
 
 
-def process_directive(user_text: str, notify_fn, collapse_fn) -> str:
+_DEPT_PRE = {
+    "spotify": "VIBE", "youtube": "PULSE", "ui_click": "PULSE", "os_control": "VIBE",
+    "screen_vision": "PULSE", "screen_guide": "PULSE", "app_control": "VIBE",
+    "file_search": "SENTINEL", "web_action": "PULSE", "notes": "ATLAS",
+    "timer": "AERO", "system_info": "SENTINEL", "skydive_act": "PULSE",
+}
+
+
+def _record_trace(trace: dict) -> None:
+    with _trace_lock:
+        last_turn_traces.append(trace)
+        cbs = list(_trace_callbacks)
+    for cb in cbs:
+        try:
+            cb(trace)
+        except Exception:
+            pass
+
+
+def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None) -> str:
     log_comms("DEVANG", user_text)
+    with _trace_lock:
+        last_turn_traces.clear()
     key = get_groq_key()
-    if not key:
+    if not key and not get_gemini_key():
         msg = "Sir, please paste your gsk Groq key in the bottom-right box and press Enter."
         log_comms("AERO", msg)
         return msg
 
     with _history_lock:
+        my_gen = _history_gen
         conversation_history.append({"role": "user", "content": user_text})
         del conversation_history[:-12]
         messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(conversation_history)
@@ -372,6 +1047,9 @@ def process_directive(user_text: str, notify_fn, collapse_fn) -> str:
     latency, provider = res["ms"], get_active_model_label()
 
     if res["error"] and not res["content"] and not res["tool_calls"]:
+        with _history_lock:
+            if my_gen == _history_gen and conversation_history and conversation_history[-1]["role"] == "user":
+                conversation_history.pop()
         log_comms("AERO_ERR", res["error"])
         notify_fn("ATLAS", "ERROR", "LLM unreachable", latency, "OFFLINE")
         reply = "I can't reach my language model right now, sir. Check the Groq key or your connection."
@@ -382,35 +1060,86 @@ def process_directive(user_text: str, notify_fn, collapse_fn) -> str:
 
     spoken_parts: list[str] = []
     dept_used = "AERO"
-    calls = res["tool_calls"][:3]
+    calls = res["tool_calls"][:5]
+    any_tool_succeeded = False
     if calls:
         collapsed = False
+        prev_focus_change = False
         for call in calls:
             name = (call.get("function") or {}).get("name", "")
             args = _parse_args(call)
+            pre = (_s(args.get("department")).upper() if name == "subagent"
+                   else _DEPT_PRE.get(name, "AERO"))
+            step_t0 = time.time()
             try:
+                if prev_focus_change and (
+                    name in ("ui_click", "screen_guide")
+                    or (name == "app_control" and _s(args.get("action")).lower() in ("type", "hotkey"))
+                ):
+                    time.sleep(0.45)
                 if not collapsed:
                     collapse_fn()
                     collapsed = True
-                pre = (_s(args.get("department")).upper() if name == "subagent"
-                       else {"spotify": "VIBE", "youtube": "PULSE", "ui_click": "PULSE", "os_control": "VIBE"}.get(name, "AERO"))
-                notify_fn(pre or "AERO", "EXECUTING", f"{name} {_s(args.get('action'))} {_s(args.get('query') or args.get('text'))}".strip(), latency, provider)
-                dept, desc, out = _run_tool(name, args)
+                desc_arg = _s(
+                    args.get("query") or args.get("text") or args.get("target")
+                    or args.get("target_text") or args.get("question")
+                    or args.get("goal") or args.get("command") or args.get("value")
+                )
+                notify_fn(pre or "AERO", "EXECUTING", f"{name} {_s(args.get('action'))} {desc_arg}".strip(), latency, provider)
+                status_cb = lambda msg: notify_fn("PULSE", "EXECUTING", str(msg)[:48], latency, provider)
+                dept, desc, out = _run_tool(name, args, key=key, stop_event=stop_event, status_cb=status_cb)
                 dept_used = dept
+                any_tool_succeeded = True
                 notify_fn(dept, "DONE", (out or desc)[:48], latency, provider)
                 log_comms(f"TOOL [{dept}]", f"{name} {json.dumps(args)} -> {out}")
+                _record_trace({
+                    "tool": name, "dept": dept, "args": args, "status": "DONE",
+                    "result": out or desc, "ms": int((time.time() - step_t0) * 1000),
+                })
                 if out:
                     spoken_parts.append(out)
+                prev_focus_change = (
+                    (name == "app_control" and _s(args.get("action")).lower() == "launch")
+                    or (name == "os_control" and _s(args.get("action")).lower() in ("switch_window", "new_tab"))
+                    or name == "web_action"
+                )
             except ValueError as e:
                 log_comms("TOOL_REJECTED", f"{name} {args}: {e}")
+                _record_trace({
+                    "tool": name, "dept": pre or "AERO", "args": args, "status": "REJECTED",
+                    "result": str(e), "ms": int((time.time() - step_t0) * 1000),
+                })
             except Exception as e:
                 log_comms("TOOL_ERROR", f"{name}: {e}")
+                notify_fn(pre or "AERO", "ERROR", str(e)[:48], latency, provider)
+                _record_trace({
+                    "tool": name, "dept": pre or "AERO", "args": args, "status": "ERROR",
+                    "result": str(e), "ms": int((time.time() - step_t0) * 1000),
+                })
                 spoken_parts.append("That action failed, sir. I've logged the details.")
-    reply = " ".join(spoken_parts).strip() or res["content"] or \
-        ("Could you say that again, sir?" if calls else "Done, sir.")
+
+    if calls and not any_tool_succeeded:
+        raw_reply = " ".join(spoken_parts).strip() or "Could you say that again, sir?"
+    else:
+        raw_reply = " ".join(spoken_parts).strip() or res["content"] or \
+            ("Could you say that again, sir?" if calls else "Done, sir.")
+
+    reply = _sanitize_spoken_reply(raw_reply) or "Done, sir."
 
     notify_fn("AERO", "ONLINE", reply[:48], latency, provider)
     with _history_lock:
-        conversation_history.append({"role": "assistant", "content": reply})
+        refusal_markers = (
+            "i'm sorry, but i can't help",
+            "i cannot fulfill this request",
+            "i am unable to help",
+            "i cannot assist with that",
+        )
+        if my_gen == _history_gen:
+            if (calls and not any_tool_succeeded) or any(m in reply.lower() for m in refusal_markers):
+                # Do not poison persistent conversation history with failed tool calls or refusals
+                if conversation_history and conversation_history[-1].get("role") == "user":
+                    conversation_history.pop()
+            else:
+                conversation_history.append({"role": "assistant", "content": reply})
     log_comms("AERO", f"[{dept_used}] {reply}")
     return reply

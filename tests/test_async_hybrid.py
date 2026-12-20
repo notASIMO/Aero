@@ -75,19 +75,29 @@ def test_fastapi_websocket_connection_and_streaming():
 # 2. ASYNCHRONOUS STREAMING LLM TESTS
 # ============================================================================
 
-def test_async_llm_stream_generator():
+def test_async_llm_stream_generator(monkeypatch):
+    class _FakeResp:
+        status_code = 200
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def aiter_lines(self):
+            for tok in ("Systems ", "online, ", "sir."):
+                yield f'data: {json.dumps({"choices": [{"delta": {"content": tok}}]})}'
+            yield "data: [DONE]"
+
+    class _FakeClient:
+        def stream(self, *a, **k): return _FakeResp()
+
     async def _test():
-        llm = AsyncStreamingLLM()
+        llm = AsyncStreamingLLM(api_key="gsk_test_mock_key")
+        monkeypatch.setattr(llm, "get_client", lambda: asyncio.sleep(0, result=_FakeClient()))
         tokens = []
         async for token in llm.stream_tokens("Hello Aero", system_instruction="Reply briefly."):
             tokens.append(token)
-            if len(tokens) >= 2:
-                break
-        await llm.close()
         return tokens
 
     tokens = asyncio.run(_test())
-    assert len(tokens) > 0, "Expected async generator to yield tokens"
+    assert "".join(tokens) == "Systems online, sir."
 
 
 # ============================================================================
@@ -102,6 +112,9 @@ def test_mcp_server_tools_list():
     assert "vscode_bridge" in tool_names
     assert "read_project_file" in tool_names
     assert "write_project_file" in tool_names
+    assert "self_heal_aero" in tool_names
+    assert "gemini_neon_bridge" in tool_names
+    assert "arrange_windows" in tool_names
 
 def test_mcp_tool_execution():
     out = default_mcp_client.call_tool("git_audit", {"subcommand": "status"})
@@ -124,7 +137,22 @@ def test_langchain_mcp_tools_creation():
 # 4. LANGCHAIN AGENTS WITH BUILT-IN MEMORY TESTS
 # ============================================================================
 
-def test_nova_langchain_agent_memory():
+class _FakeChunk:
+    def __init__(self, c):
+        self.content = c
+
+
+class _FakeChatLLM:
+    def __init__(self, reply="Mocked agent response, sir."):
+        self.reply = reply
+
+    async def astream(self, messages):
+        for w in self.reply.split():
+            yield _FakeChunk(w + " ")
+
+
+def test_nova_langchain_agent_memory(monkeypatch):
+    monkeypatch.setattr(nova_agent, "_active_llm", lambda: _FakeChatLLM("Cached architecture ready."))
     async def _test():
         nova_agent.memory.clear()
         assert len(nova_agent.memory.messages) == 0
@@ -141,7 +169,8 @@ def test_nova_langchain_agent_memory():
     assert len(nova_agent.memory.messages) >= 2
     assert isinstance(nova_agent.memory.messages[0], HumanMessage)
 
-def test_sentinel_langchain_agent_mcp():
+def test_sentinel_langchain_agent_mcp(monkeypatch):
+    monkeypatch.setattr(sentinel_agent, "_active_llm", lambda: _FakeChatLLM("Security status: PASSED."))
     async def _test():
         sentinel_agent.memory.clear()
         tokens = []
@@ -154,7 +183,11 @@ def test_sentinel_langchain_agent_mcp():
     assert "Aero Sentinel Active" in full or "Auditing" in full
     assert len(sentinel_agent.memory.messages) >= 1
 
-def test_pulse_langchain_agent_research():
+def test_pulse_langchain_agent_research(monkeypatch):
+    opened = []
+    import webbrowser
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(pulse_agent, "_active_llm", lambda: _FakeChatLLM("Quantum computing uses qubits."))
     async def _test():
         pulse_agent.memory.clear()
         tokens = []
@@ -164,6 +197,7 @@ def test_pulse_langchain_agent_research():
 
     tokens = asyncio.run(_test())
     assert len(tokens) > 0
+    assert opened and "Quantum" in opened[0]
     assert len(pulse_agent.memory.messages) >= 1
 
 
@@ -171,14 +205,13 @@ def test_pulse_langchain_agent_research():
 # 5. ASYNC BACKEND AGENTS TESTS
 # ============================================================================
 
-def test_aero_async_agent():
+def test_aero_async_agent(monkeypatch):
+    monkeypatch.setattr(aero_agent, "_active_llm", lambda: _FakeChatLLM("All systems operational."))
     async def _test():
         aero_agent.memory.clear()
         tokens = []
         async for tok in aero_agent.stream_orchestration("System status check"):
             tokens.append(tok)
-            if len(tokens) >= 2:
-                break
         return tokens
 
     tokens = asyncio.run(_test())
@@ -187,14 +220,13 @@ def test_aero_async_agent():
     assert hasattr(aero_agent, "mcp_tools")
     assert len(aero_agent.mcp_tools) > 0
 
-def test_atlas_async_agent():
+def test_atlas_async_agent(monkeypatch):
+    monkeypatch.setattr(atlas_agent, "_active_llm", lambda: _FakeChatLLM("Async queue latency minimal."))
     async def _test():
         atlas_agent.memory.clear()
         tokens = []
         async for tok in atlas_agent.stream_reasoning("Evaluate async queue performance"):
             tokens.append(tok)
-            if len(tokens) >= 2:
-                break
         return tokens
 
     tokens = asyncio.run(_test())
@@ -203,7 +235,10 @@ def test_atlas_async_agent():
     assert hasattr(atlas_agent, "mcp_tools")
     assert len(atlas_agent.mcp_tools) > 0
 
-def test_vibe_async_agent():
+def test_vibe_async_agent(monkeypatch):
+    import tools as tools_mod
+    pressed = []
+    monkeypatch.setattr(tools_mod, "press", lambda *k: pressed.append(k))
     async def _test():
         vibe_agent.memory.clear()
         tokens = []
@@ -214,6 +249,7 @@ def test_vibe_async_agent():
     tokens = asyncio.run(_test())
     full = "".join(tokens)
     assert "VIBE" in full
+    assert pressed == [("volup",)] * 5
     assert len(vibe_agent.memory.messages) >= 1
     assert hasattr(vibe_agent, "mcp_tools")
     assert len(vibe_agent.mcp_tools) > 0

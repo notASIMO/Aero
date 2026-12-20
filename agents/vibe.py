@@ -26,40 +26,32 @@ def focus_window(keyword: str) -> bool:
 def run_vibe(action: str, val: str = "", state_callback=None, war_room_callback=None) -> str:
     if state_callback: state_callback("VIBE", "OPS", f"{action} {val}".strip(), "#1DB954")
 
+    try:
+        from tools import execute_spotify_tool, execute_os_tool
+        if action == "spotify":
+            res = execute_spotify_tool("search_and_play" if val.strip() else "open", val.strip())
+            if state_callback: state_callback("VIBE", "PLAYING" if val else "READY", val or "Spotify", "#1DB954")
+            return res
+        res = execute_os_tool(action, val)
+        if state_callback: state_callback("VIBE", "DONE", action, "#00E676")
+        return res
+    except Exception:
+        pass
+
     if action == "spotify":
         if not focus_window("Spotify"):
             subprocess.Popen("start spotify:", shell=True, creationflags=CREATE_NO_WINDOW)
-            time.sleep(2.8)
+            time.sleep(2.0)
             focus_window("Spotify")
         if val.strip():
-            time.sleep(0.8)
-            pyautogui.hotkey("ctrl", "l")
-            time.sleep(0.25)
-            pyperclip.copy(val.strip())
-            pyautogui.hotkey("ctrl", "v")
-            time.sleep(0.3)
-            pyautogui.press("enter")
-            time.sleep(1.0)
-            pyautogui.press("tab")
-            pyautogui.press("enter")
-            if state_callback: state_callback("VIBE", "PLAYING", val, "#1DB954")
+            webbrowser.open(f"https://open.spotify.com/search/{val.strip()}")
             return f"Playing {val} on Spotify."
-        if state_callback: state_callback("VIBE", "READY", "Spotify focused", "#1DB954")
         return "Spotify focused."
 
-    elif action == "next_desktop": pyautogui.hotkey("win", "ctrl", "right")
-    elif action == "prev_desktop": pyautogui.hotkey("win", "ctrl", "left")
-    elif action == "new_desktop": pyautogui.hotkey("win", "ctrl", "d")
-    elif action == "next_tab": pyautogui.hotkey("ctrl", "tab")
-    elif action == "prev_tab": pyautogui.hotkey("ctrl", "shift", "tab")
-    elif action == "new_tab": pyautogui.hotkey("ctrl", "t")
-    elif action == "close_tab": pyautogui.hotkey("ctrl", "w")
     elif action == "media_play_pause": pyautogui.press("playpause")
     elif action == "media_next": pyautogui.press("nexttrack")
-    elif action == "volume_up":
-        for _ in range(5): pyautogui.press("volumeup")
-    elif action == "volume_down":
-        for _ in range(5): pyautogui.press("volumedown")
+    elif action == "volume_up": pyautogui.press("volumeup")
+    elif action == "volume_down": pyautogui.press("volumedown")
     elif action == "focus_app" and val:
         if not focus_window(val):
             subprocess.Popen(f"start {val}", shell=True, creationflags=CREATE_NO_WINDOW)

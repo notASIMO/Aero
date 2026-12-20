@@ -94,8 +94,8 @@ async def speak_streamed(text: str):
             pygame.mixer.music.load(out_file)
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy():
-                # Barge-in: space or Alt key press halts speech immediately
-                if keyboard.is_pressed("space") or keyboard.is_pressed("alt"):
+                # Barge-in: Escape or Alt+S halts speech immediately
+                if keyboard.is_pressed("escape") or (keyboard.is_pressed("alt") and keyboard.is_pressed("s")):
                     pygame.mixer.music.stop()
                     break
                 await asyncio.sleep(0.02)
