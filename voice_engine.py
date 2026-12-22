@@ -416,18 +416,263 @@ def _float_to_int16(audio_float: np.ndarray) -> np.ndarray:
     return scaled.astype(np.int16)
 
 
+_LAST_AUDIO_ROUTE_LOG = ""
+_WIN_EP_LOCK = threading.Lock()
+_WIN_EP_CACHE: dict = {"eps": [], "ts": 0.0}
+
+
+def _list_win_render_endpoints(force: bool = False) -> list[dict]:
+    """Query active Windows multimedia render endpoints with volume & mute state via COM."""
+    if sys.platform != "win32":
+        return []
+    now = time.monotonic()
+    with _WIN_EP_LOCK:
+        if not force and _WIN_EP_CACHE["eps"] and (now - _WIN_EP_CACHE["ts"]) < 2.5:
+            return [dict(x) for x in _WIN_EP_CACHE["eps"]]
+
+    eps: list[dict] = []
+    com_inited = False
+    try:
+        import ctypes
+        from ctypes import POINTER, byref, c_float, c_int, c_uint, wintypes
+        import comtypes
+        from comtypes import CLSCTX_ALL, COMMETHOD, CoCreateInstance, GUID, IUnknown
+
+        class _PROPERTYKEY(ctypes.Structure):
+            _fields_ = [("fmtid", GUID), ("pid", wintypes.DWORD)]
+
+        class _PROPVARIANT(ctypes.Structure):
+            _fields_ = [
+                ("vt", wintypes.USHORT),
+                ("wReserved1", wintypes.USHORT),
+                ("wReserved2", wintypes.USHORT),
+                ("wReserved3", wintypes.USHORT),
+                ("pwszVal", wintypes.LPWSTR),
+                ("pad", ctypes.c_uint64),
+            ]
+
+        class _IPropertyStore(IUnknown):
+            _iid_ = GUID("{886d8eeb-8cf2-4446-8d02-cdba1dbdcf99}")
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, "GetCount", (["out"], POINTER(wintypes.DWORD), "cProps")),
+                COMMETHOD([], ctypes.HRESULT, "GetAt", (["in"], wintypes.DWORD, "iProp"), (["out"], POINTER(_PROPERTYKEY), "pkey")),
+                COMMETHOD([], ctypes.HRESULT, "GetValue", (["in"], POINTER(_PROPERTYKEY), "key"), (["out"], POINTER(_PROPVARIANT), "pv")),
+            ]
+
+        class _IAudioEndpointVolume(IUnknown):
+            _iid_ = GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, "RegisterControlChangeNotify", (["in"], ctypes.c_void_p, "pNotify")),
+                COMMETHOD([], ctypes.HRESULT, "UnregisterControlChangeNotify", (["in"], ctypes.c_void_p, "pNotify")),
+                COMMETHOD([], ctypes.HRESULT, "GetChannelCount", (["out"], POINTER(c_uint), "pnChannelCount")),
+                COMMETHOD([], ctypes.HRESULT, "SetMasterVolumeLevel", (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], ctypes.HRESULT, "SetMasterVolumeLevelScalar", (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], ctypes.HRESULT, "GetMasterVolumeLevel", (["out"], POINTER(c_float), "pfLevelDB")),
+                COMMETHOD([], ctypes.HRESULT, "GetMasterVolumeLevelScalar", (["out"], POINTER(c_float), "pfLevel")),
+                COMMETHOD([], ctypes.HRESULT, "SetChannelVolumeLevel", (["in"], c_uint, "nChannel"), (["in"], c_float, "fLevelDB"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], ctypes.HRESULT, "SetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"), (["in"], c_float, "fLevel"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], ctypes.HRESULT, "GetChannelVolumeLevel", (["in"], c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevelDB")),
+                COMMETHOD([], ctypes.HRESULT, "GetChannelVolumeLevelScalar", (["in"], c_uint, "nChannel"), (["out"], POINTER(c_float), "pfLevel")),
+                COMMETHOD([], ctypes.HRESULT, "SetMute", (["in"], wintypes.BOOL, "bMute"), (["in"], POINTER(GUID), "pguidEventContext")),
+                COMMETHOD([], ctypes.HRESULT, "GetMute", (["out"], POINTER(wintypes.BOOL), "pbMute")),
+            ]
+
+        class _IMMDevice(IUnknown):
+            _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, "Activate", (["in"], POINTER(GUID), "iid"), (["in"], wintypes.DWORD, "dwClsCtx"), (["in"], ctypes.c_void_p, "pActivationParams"), (["out"], POINTER(POINTER(IUnknown)), "ppInterface")),
+                COMMETHOD([], ctypes.HRESULT, "OpenPropertyStore", (["in"], wintypes.DWORD, "stgmAccess"), (["out"], POINTER(POINTER(_IPropertyStore)), "ppProperties")),
+                COMMETHOD([], ctypes.HRESULT, "GetId", (["out"], POINTER(wintypes.LPWSTR), "ppstrId")),
+                COMMETHOD([], ctypes.HRESULT, "GetState", (["out"], POINTER(wintypes.DWORD), "pdwState")),
+            ]
+
+        class _IMMDeviceCollection(IUnknown):
+            _iid_ = GUID("{0BD7A1BE-7A1A-44DB-8397-CC5392387B5E}")
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, "GetCount", (["out"], POINTER(c_uint), "pcDevices")),
+                COMMETHOD([], ctypes.HRESULT, "Item", (["in"], c_uint, "nDevice"), (["out"], POINTER(POINTER(_IMMDevice)), "ppDevice")),
+            ]
+
+        class _IMMDeviceEnumerator(IUnknown):
+            _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, "EnumAudioEndpoints", (["in"], c_int, "dataFlow"), (["in"], wintypes.DWORD, "dwStateMask"), (["out"], POINTER(POINTER(_IMMDeviceCollection)), "ppDevices")),
+                COMMETHOD([], ctypes.HRESULT, "GetDefaultAudioEndpoint", (["in"], c_int, "dataFlow"), (["in"], c_int, "role"), (["out"], POINTER(POINTER(_IMMDevice)), "ppEndpoint")),
+            ]
+
+        clsid = GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+        pkey = _PROPERTYKEY(GUID("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)
+
+        try:
+            hr = ctypes.OleDLL("ole32").CoInitializeEx(None, 0)
+            com_inited = hr in (0, 1)
+        except Exception:
+            com_inited = False
+
+        en = CoCreateInstance(clsid, _IMMDeviceEnumerator)
+        def_id = ""
+        try:
+            def_dev = en.GetDefaultAudioEndpoint(0, 0)  # eRender, eConsole
+            def_id = str(def_dev.GetId() or "")
+        except Exception:
+            def_id = ""
+
+        col = en.EnumAudioEndpoints(0, 1)  # eRender, DEVICE_STATE_ACTIVE
+        cnt = col.GetCount()
+        ole32 = ctypes.OleDLL("ole32")
+        for i in range(cnt):
+            dev = col.Item(i)
+            did = str(dev.GetId() or "")
+            ps = dev.OpenPropertyStore(0)
+            pv = ps.GetValue(byref(pkey))
+            name = str(pv.pwszVal or "").strip()
+            try:
+                ole32.PropVariantClear(byref(pv))
+            except Exception:
+                pass
+            vol_unk = dev.Activate(byref(_IAudioEndpointVolume._iid_), CLSCTX_ALL, None)
+            vol_iface = vol_unk.QueryInterface(_IAudioEndpointVolume)
+            lvl = float(vol_iface.GetMasterVolumeLevelScalar())
+            muted = bool(vol_iface.GetMute())
+            if name:
+                eps.append({
+                    "name": name,
+                    "default": bool(did and def_id and did == def_id),
+                    "vol": lvl,
+                    "mute": muted,
+                })
+        with _WIN_EP_LOCK:
+            _WIN_EP_CACHE["eps"] = [dict(x) for x in eps]
+            _WIN_EP_CACHE["ts"] = time.monotonic()
+    except Exception:
+        pass
+    finally:
+        if com_inited:
+            try:
+                ctypes.OleDLL("ole32").CoUninitialize()
+            except Exception:
+                pass
+    return eps
+
+
+def _adapt_output_pcm(arr: np.ndarray, src_sr: int, dst_sr: int, dst_ch: int) -> np.ndarray:
+    """Convert int16 PCM array cleanly across channel counts and sample rates."""
+    if arr.ndim == 1:
+        out = arr.reshape(-1, 1)
+    else:
+        out = arr
+    if src_sr != dst_sr and out.shape[0] > 1:
+        n_out = max(1, int(round(out.shape[0] * float(dst_sr) / float(src_sr))))
+        x_old = np.linspace(0.0, 1.0, num=out.shape[0], endpoint=False)
+        x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
+        cols = [np.interp(x_new, x_old, out[:, c].astype(np.float32)) for c in range(out.shape[1])]
+        out = np.clip(np.stack(cols, axis=1), -32767, 32767).astype(np.int16)
+    if out.shape[1] == 1 and dst_ch >= 2:
+        out = np.repeat(out, dst_ch, axis=1)
+    elif out.shape[1] > dst_ch:
+        out = out[:, :dst_ch]
+    return np.ascontiguousarray(out, dtype=np.int16)
+
+
+def _pick_target_output_device(sd, req_sr: int, req_ch: int) -> tuple[Optional[int], int, int]:
+    """Select an active unmuted Windows audio output device compatible with sounddevice."""
+    global _LAST_AUDIO_ROUTE_LOG
+    forced = os.environ.get("AERO_SPEAKER_DEVICE", "").strip().lower()
+    eps = _list_win_render_endpoints()
+    target_name = forced
+    reason = ""
+
+    if not target_name and eps:
+        def_ep = next((e for e in eps if e["default"]), None)
+        unmuted = [e for e in eps if not e["mute"] and e["vol"] > 0.02]
+        if def_ep and not def_ep["mute"] and def_ep["vol"] > 0.02:
+            dlow = def_ep["name"].lower()
+            # If default is Bluetooth Hands-Free, prefer stereo A2DP Headphones when also active & unmuted
+            if "hands-free" in dlow:
+                base_tok = dlow.split("(")[1].split("hands-free")[0].strip() if "(" in dlow else ""
+                a2dp = next(
+                    (e for e in unmuted if "headphones" in e["name"].lower() and (not base_tok or base_tok in e["name"].lower())),
+                    None,
+                )
+                target_name = a2dp["name"] if a2dp else def_ep["name"]
+            else:
+                target_name = def_ep["name"]
+        elif unmuted:
+            # Default endpoint is muted or zero volume -> route to active unmuted speaker/headphones!
+            def _ep_rank(e):
+                nl = e["name"].lower()
+                spk = 2 if ("speaker" in nl or "realtek" in nl) else (1 if "headphones" in nl else 0)
+                return (spk, e["vol"])
+            picked_ep = max(unmuted, key=_ep_rank)
+            target_name = picked_ep["name"]
+            if def_ep:
+                reason = f"default {def_ep['name']!r} muted={def_ep['mute']} vol={def_ep['vol']:.0%}"
+
+    if not target_name:
+        return None, int(req_sr), int(req_ch)
+
+    t_low = target_name.lower()
+    t_prefix = t_low[:26]
+    try:
+        devs = sd.query_devices()
+    except Exception:
+        return None, int(req_sr), int(req_ch)
+
+    cands = []
+    for idx, d in enumerate(devs):
+        max_out = int(d.get("max_output_channels", 0) or 0)
+        if max_out <= 0:
+            continue
+        nl = str(d.get("name", "") or "").lower()
+        if t_low in nl or nl in t_low or (len(t_prefix) >= 10 and t_prefix in nl):
+            try:
+                ha = str(sd.query_hostapis(d["hostapi"])["name"]).lower()
+            except Exception:
+                ha = ""
+            if "wdm-ks" in ha:
+                continue
+            ha_rank = 3 if "mme" in ha else (2 if "directsound" in ha else 1)
+            cands.append((ha_rank, idx, d))
+
+    cands.sort(key=lambda item: (-item[0], item[1]))
+    for _rank, idx, d in cands:
+        max_out = int(d.get("max_output_channels", 1) or 1)
+        ch_try = min(max_out, max(1, int(req_ch)))
+        try:
+            sd.check_output_settings(device=idx, samplerate=int(req_sr), channels=ch_try)
+            note = f"route={d['name']!r} ({reason})" if reason else ""
+            if note and note != _LAST_AUDIO_ROUTE_LOG:
+                _LAST_AUDIO_ROUTE_LOG = note
+            return idx, int(req_sr), ch_try
+        except Exception:
+            dev_sr = int(round(float(d.get("default_samplerate") or 48000)))
+            for ch_fb in (min(2, max_out), 1):
+                try:
+                    sd.check_output_settings(device=idx, samplerate=dev_sr, channels=ch_fb)
+                    note = f"route={d['name']!r}@{dev_sr}Hz ({reason})" if reason else ""
+                    if note and note != _LAST_AUDIO_ROUTE_LOG:
+                        _LAST_AUDIO_ROUTE_LOG = note
+                    return idx, dev_sr, ch_fb
+                except Exception:
+                    continue
+    return None, int(req_sr), int(req_ch)
+
+
 def _stream_pcm_blocks(
     pcm_iter,
     interrupt_event: threading.Event,
     on_audio_start: Optional[Callable[[], None]] = None,
 ) -> bool:
-    """Stream (sample_rate, int16_array) items via sounddevice with 20ms interrupt polling."""
+    """Stream (sample_rate, int16_array) items via sounddevice with 20ms interrupt polling & active unmuted routing."""
     import sounddevice as sd
 
     started = False
     was_aborted = False
     stream = None
-    current_sr = 0
+    src_sr = 0
+    out_dev: Optional[int] = None
+    out_sr = 0
+    out_ch = 1
     block_frames = 0
 
     try:
@@ -448,22 +693,49 @@ def _stream_pcm_blocks(
             if arr.ndim == 1:
                 arr = arr.reshape(-1, 1)
 
-            if stream is None or sr != current_sr:
+            if stream is None or int(sr) != src_sr:
                 if stream is not None:
                     try:
                         stream.stop()
                         stream.close()
                     except Exception:
                         pass
-                current_sr = int(sr)
-                block_frames = max(1, int(current_sr * 0.02))
-                stream = sd.OutputStream(
-                    samplerate=current_sr,
-                    channels=arr.shape[1],
-                    dtype="int16",
-                    blocksize=block_frames,
-                )
-                stream.start()
+                src_sr = int(sr)
+                out_dev, out_sr, out_ch = _pick_target_output_device(sd, src_sr, arr.shape[1])
+                block_frames = max(1, int(out_sr * 0.02))
+                try:
+                    open_kw: dict = {
+                        "samplerate": out_sr,
+                        "channels": out_ch,
+                        "dtype": "int16",
+                        "blocksize": block_frames,
+                    }
+                    if out_dev is not None:
+                        open_kw["device"] = out_dev
+                    stream = sd.OutputStream(**open_kw)
+                    stream.start()
+                except Exception:
+                    # Reinitialize PortAudio once in case an audio endpoint hot-plugged
+                    try:
+                        sd._terminate()
+                        sd._initialize()
+                    except Exception:
+                        pass
+                    out_dev, out_sr, out_ch = _pick_target_output_device(sd, src_sr, arr.shape[1])
+                    block_frames = max(1, int(out_sr * 0.02))
+                    open_kw = {
+                        "samplerate": out_sr,
+                        "channels": out_ch,
+                        "dtype": "int16",
+                        "blocksize": block_frames,
+                    }
+                    if out_dev is not None:
+                        open_kw["device"] = out_dev
+                    stream = sd.OutputStream(**open_kw)
+                    stream.start()
+
+            if src_sr != out_sr or arr.shape[1] != out_ch:
+                arr = _adapt_output_pcm(arr, src_sr, out_sr, out_ch)
 
             total = arr.shape[0]
             pos = 0

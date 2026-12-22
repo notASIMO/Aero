@@ -23,6 +23,7 @@ from tools import (
     execute_os_tool, execute_subagent_tool, capture_screen_b64, summarize_ui_context,
     execute_screen_guide_tool, execute_app_tool, execute_file_tool,
     execute_web_tool, execute_notes_tool, execute_timer_tool, execute_system_info_tool,
+    find_existing_open_target, activate_existing_open_target, launch_app as _launch_app,
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +66,13 @@ _trace_lock = threading.Lock()
 _trace_callbacks: list = []
 _ORIG_EXECUTE_SUBAGENT = execute_subagent_tool
 _ORIG_CAPTURE_SCREEN = capture_screen_b64
+_ORIG_EXECUTE_APP = execute_app_tool
+_ORIG_EXECUTE_WEB = execute_web_tool
+_ORIG_EXECUTE_YT = execute_youtube_tool
+_ORIG_EXECUTE_SPOTIFY = execute_spotify_tool
+
+_open_choice_lock = threading.Lock()
+_PENDING_OPEN_CHOICE: dict | None = None
 
 
 # ----------------------------------------------------------------------------
@@ -126,12 +134,14 @@ def get_gemini_key() -> str:
 
 def reset_conversation() -> None:
     """Clear persistent conversation history and turn traces for a new chat."""
-    global _history_gen
+    global _history_gen, _PENDING_OPEN_CHOICE
     with _history_lock:
         _history_gen += 1
         conversation_history.clear()
     with _trace_lock:
         last_turn_traces.clear()
+    with _open_choice_lock:
+        _PENDING_OPEN_CHOICE = None
     log_comms("SYSTEM", "Conversation history reset.")
 
 
@@ -1206,10 +1216,155 @@ def _record_trace(trace: dict) -> None:
             pass
 
 
+def _explicit_open_pref(user_text: str) -> str:
+    low = (user_text or "").lower()
+    if re.search(r"\b(fresh|new window|new tab|open another|brand new|separate|another one)\b", low):
+        return "fresh"
+    if re.search(r"\b(existing|switch to|already open|that tab|that window|focus that)\b", low):
+        return "existing"
+    return ""
+
+
+def _open_spec_for_call(name: str, args: dict) -> tuple[str, str] | None:
+    if name == "app_control" and _s(args.get("action")).lower() == "launch":
+        if execute_app_tool is not _ORIG_EXECUTE_APP:
+            return None
+        tgt = _s(args.get("target"))
+        return ("app", tgt) if tgt else None
+    if name == "web_action" and _s(args.get("action")).lower() == "open_url":
+        if execute_web_tool is not _ORIG_EXECUTE_WEB:
+            return None
+        q = _s(args.get("query"))
+        return ("url", q) if q else None
+    if name == "youtube" and _s(args.get("action")).lower() == "open" and not _s(args.get("query")):
+        if execute_youtube_tool is not _ORIG_EXECUTE_YT:
+            return None
+        return ("url", "https://www.youtube.com")
+    if name == "spotify" and _s(args.get("action")).lower() == "open" and not (_s(args.get("query")) or _s(args.get("song_query"))):
+        if execute_spotify_tool is not _ORIG_EXECUTE_SPOTIFY:
+            return None
+        return ("site", "spotify")
+    return None
+
+
+def _run_fresh_open(name: str, args: dict) -> str:
+    if name == "app_control":
+        tgt = _s(args.get("target"))
+        return _launch_app(tgt, force_new_window=True)
+    if name == "web_action":
+        import tools as _t
+        url = _t.normalize_url(_s(args.get("query")))
+        _t.launch_brave_new_tab(url)
+        time.sleep(0.35)
+        return f"Opened a fresh tab for {url.split('//', 1)[-1].split('/', 1)[0]}."
+    if name == "youtube":
+        import tools as _t
+        _t.launch_brave_new_tab(_t.SITES["youtube"]["home"])
+        return "Opened a fresh YouTube tab."
+    if name == "spotify":
+        import tools as _t
+        _t.launch_brave_new_tab(_t.SITES["spotify"]["home"])
+        return "Opened a fresh Spotify tab."
+    return "Opened."
+
+
+def _format_open_question(match: dict) -> str:
+    label = str(match.get("label") or match.get("target") or "that").strip()
+    title = str(match.get("tab_name") or match.get("title") or "").strip()
+    short_title = title[:42] + ("..." if len(title) > 42 else "")
+    noun = "tab" if (match.get("kind") in ("url", "site") or match.get("tab_name")) else "window"
+    where = " on another desktop" if match.get("other_desktop") else ""
+    detail = f" ({short_title})" if short_title and short_title.lower() != label.lower() else ""
+    return (
+        f"{label} is already open{where}{detail}. "
+        f"Should I switch to that {noun}, or open a fresh one?"
+    )
+
+
+def _maybe_resolve_pending_open_choice(user_text: str, notify_fn, collapse_fn, stop_event=None) -> str | None:
+    """Resolve user response to an open existing-vs-fresh tab/window prompt."""
+    global _PENDING_OPEN_CHOICE
+    with _open_choice_lock:
+        pending = _PENDING_OPEN_CHOICE
+        if pending is None:
+            return None
+        if (time.time() - float(pending.get("ts", 0))) > 90.0:
+            _PENDING_OPEN_CHOICE = None
+            return None
+        low = (user_text or "").lower().strip(" .,!?")
+        choice = ""
+        if re.search(r"\b(fresh|new one|new tab|new window|another|separate|open new|brand new|clean)\b", low):
+            choice = "fresh"
+        elif re.search(r"\b(existing|that one|old one|first one|switch|already open|current|focus|open that|use that|that tab|that window|same|previous)\b", low) or low in ("yes", "yeah", "yep", "sure", "ok", "okay"):
+            choice = "existing"
+        elif low in ("neither", "cancel", "never mind", "nevermind", "forget it", "no", "nope"):
+            choice = "cancel"
+        if not choice:
+            _PENDING_OPEN_CHOICE = None
+            return None
+        _PENDING_OPEN_CHOICE = None
+
+    collapse_fn()
+    step_t0 = time.time()
+    parts: list[str] = []
+    if choice == "cancel":
+        msg = "Alright, I left it as is."
+        with _history_lock:
+            conversation_history.append({"role": "user", "content": user_text})
+            conversation_history.append({"role": "assistant", "content": msg})
+            del conversation_history[:-12]
+        notify_fn("AERO", "ONLINE", msg[:48], 0, "LOCAL")
+        return msg
+
+    if choice == "existing":
+        out = activate_existing_open_target(pending.get("match"))
+    else:
+        out = _run_fresh_open(pending.get("orig_tool", ""), pending.get("orig_args", {}))
+    parts.append(out)
+    _record_trace({
+        "tool": pending.get("orig_tool", "open"),
+        "dept": "VIBE",
+        "args": {"choice": choice, **dict(pending.get("orig_args") or {})},
+        "status": "DONE",
+        "result": out,
+        "ms": int((time.time() - step_t0) * 1000),
+    })
+
+    followups = pending.get("followup_calls") or []
+    prev_focus_change = True
+    for call in followups:
+        fname = (call.get("function") or {}).get("name", "")
+        fargs = _parse_args(call)
+        try:
+            if prev_focus_change and fname == "app_control" and _s(fargs.get("action")).lower() == "type" and not _s(fargs.get("target")):
+                import tools as _t
+                _t.ensure_active_editable_focus(timeout_s=1.8)
+            dept, _desc, fout = _run_tool(fname, fargs, key=get_groq_key(), stop_event=stop_event)
+            if fout:
+                parts.append(fout)
+            notify_fn(dept, "DONE", (fout or fname)[:48], 0, get_active_model_label())
+        except Exception as e:
+            log_comms("TOOL_ERROR", f"{fname}: {e}")
+            parts.append("That follow-up step didn't go through.")
+
+    reply = _sanitize_spoken_reply(" ".join(parts)) or out
+    with _history_lock:
+        conversation_history.append({"role": "user", "content": user_text})
+        conversation_history.append({"role": "assistant", "content": reply})
+        del conversation_history[:-12]
+    notify_fn("AERO", "ONLINE", reply[:48], 0, "LOCAL")
+    log_comms("AERO", f"[VIBE] {reply}")
+    return reply
+
+
 def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None, stream_cb=None) -> str:
+    global _PENDING_OPEN_CHOICE
     log_comms("DEVANG", user_text)
     with _trace_lock:
         last_turn_traces.clear()
+    resolved_open = _maybe_resolve_pending_open_choice(user_text, notify_fn, collapse_fn, stop_event=stop_event)
+    if resolved_open is not None:
+        return resolved_open
     key = get_groq_key()
     if not key and not get_gemini_key():
         msg = "Please paste your gsk Groq key in the bottom-right box and press Enter."
@@ -1248,13 +1403,69 @@ def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None, s
     if calls:
         collapsed = False
         prev_focus_change = False
-        for call in calls:
+        open_pref = _explicit_open_pref(user_text)
+        for idx, call in enumerate(calls):
             name = (call.get("function") or {}).get("name", "")
             args = _parse_args(call)
             pre = (_s(args.get("department")).upper() if name == "subagent"
                    else _DEPT_PRE.get(name, "AERO"))
             step_t0 = time.time()
             try:
+                open_spec = _open_spec_for_call(name, args)
+                if open_spec is not None:
+                    kind_o, target_o = open_spec
+                    existing_o = find_existing_open_target(kind_o, target_o)
+                    if existing_o is not None:
+                        if open_pref == "existing":
+                            if not collapsed:
+                                collapse_fn()
+                                collapsed = True
+                            out = activate_existing_open_target(existing_o)
+                            dept_used = "VIBE"
+                            any_tool_succeeded = True
+                            notify_fn("VIBE", "DONE", out[:48], latency, provider)
+                            _record_trace({
+                                "tool": name, "dept": "VIBE", "args": {**args, "choice": "existing"},
+                                "status": "DONE", "result": out, "ms": int((time.time() - step_t0) * 1000),
+                            })
+                            spoken_parts.append(out)
+                            prev_focus_change = True
+                            continue
+                        if open_pref == "fresh":
+                            if not collapsed:
+                                collapse_fn()
+                                collapsed = True
+                            out = _run_fresh_open(name, args)
+                            dept_used = "VIBE"
+                            any_tool_succeeded = True
+                            notify_fn("VIBE", "DONE", out[:48], latency, provider)
+                            _record_trace({
+                                "tool": name, "dept": "VIBE", "args": {**args, "choice": "fresh"},
+                                "status": "DONE", "result": out, "ms": int((time.time() - step_t0) * 1000),
+                            })
+                            spoken_parts.append(out)
+                            prev_focus_change = True
+                            continue
+                        with _open_choice_lock:
+                            _PENDING_OPEN_CHOICE = {
+                                "kind": kind_o,
+                                "target": target_o,
+                                "match": existing_o,
+                                "orig_tool": name,
+                                "orig_args": args,
+                                "followup_calls": calls[idx + 1:],
+                                "ts": time.time(),
+                            }
+                        q_msg = _format_open_question(existing_o)
+                        log_comms("OPEN_ASK", f"{kind_o}:{target_o} -> {existing_o.get('title','')[:48]}")
+                        notify_fn("AERO", "ONLINE", q_msg[:48], latency, provider)
+                        _record_trace({
+                            "tool": name, "dept": "AERO", "args": args,
+                            "status": "DONE", "result": q_msg, "ms": int((time.time() - step_t0) * 1000),
+                        })
+                        spoken_parts.append(q_msg)
+                        any_tool_succeeded = True
+                        break
                 if prev_focus_change and (
                     name in ("ui_click", "screen_guide")
                     or (name == "app_control" and _s(args.get("action")).lower() in ("type", "hotkey"))

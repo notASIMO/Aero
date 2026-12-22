@@ -1307,7 +1307,7 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
                             queue_models.append(cm)
                 except Exception:
                     pass
-                for fb in ("whisper-large-v3-turbo", "whisper-large-v3", "distil-whisper-large-v3-en"):
+                for fb in ("whisper-large-v3-turbo", "whisper-large-v3"):
                     if fb not in tried and fb not in queue_models:
                         queue_models.append(fb)
     gem_key = ""
@@ -1328,7 +1328,7 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
                 }],
                 "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
             }
-            r = _http.post(
+            r = sess.post(
                 f"{GEMINI_BASE}/models/gemini-3.5-transcribe:generateContent",
                 headers={"x-goog-api-key": gem_key, "Content-Type": "application/json"},
                 json=gem_payload,
@@ -1346,12 +1346,52 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
                 log_comms("STT_WARN", f"gemini-3.5-transcribe HTTP {r.status_code}: {r.text[:100]}")
         except Exception as e:
             log_comms("STT_ERR", f"gemini-3.5-transcribe: {e}")
-    try:                                    # offline-ish fallback
+    # Offline cached faster-whisper fallback (avoids failing on Groq 429 rate limits)
+    try:
+        txt_local = _transcribe_local_whisper(pcm, rate)
+        if txt_local:
+            return None if is_hallucination(txt_local) else txt_local
+    except Exception:
+        pass
+    try:                                    # online web-speech fallback
         import speech_recognition as sr
         txt = sr.Recognizer().recognize_google(sr.AudioData(pcm, rate, 2), language="en-IN").strip()
         return None if is_hallucination(txt) else txt
     except Exception:
         return None
+
+
+_LOCAL_WHISPER_LOCK = threading.Lock()
+_LOCAL_WHISPER_MODEL = None
+_LOCAL_WHISPER_FAILED = False
+
+
+def _transcribe_local_whisper(pcm: bytes, rate: int) -> str | None:
+    global _LOCAL_WHISPER_MODEL, _LOCAL_WHISPER_FAILED
+    if _LOCAL_WHISPER_FAILED or not pcm:
+        return None
+    with _LOCAL_WHISPER_LOCK:
+        if _LOCAL_WHISPER_MODEL is None and not _LOCAL_WHISPER_FAILED:
+            try:
+                from faster_whisper import WhisperModel
+                _LOCAL_WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8", local_files_only=True)
+            except Exception:
+                _LOCAL_WHISPER_FAILED = True
+                return None
+        model = _LOCAL_WHISPER_MODEL
+    if model is None:
+        return None
+    import numpy as _np
+    audio_f32 = _np.frombuffer(pcm, dtype=_np.int16).astype(_np.float32) / 32768.0
+    if rate != 16000 and audio_f32.size > 1:
+        n_out = max(1, int(round(audio_f32.size * 16000.0 / float(rate))))
+        audio_f32 = _np.interp(
+            _np.linspace(0.0, 1.0, num=n_out, endpoint=False),
+            _np.linspace(0.0, 1.0, num=audio_f32.size, endpoint=False),
+            audio_f32,
+        ).astype(_np.float32)
+    segs, _info = model.transcribe(audio_f32, language="en", beam_size=1, vad_filter=False)
+    return " ".join(getattr(s, "text", "") for s in segs).strip() or None
 
 
 def _pcm_to_wav(pcm: bytes, rate: int) -> bytes:
@@ -1532,8 +1572,32 @@ def _condition_pcm(raw_pcm: bytes) -> bytes | None:
     return out.tobytes()
 
 
+_BAD_MIC_COOLDOWN: dict[int, float] = {}
+
+
+def _to_16k_mono_pcm(raw: bytes, src_rate: int, src_ch: int) -> bytes:
+    """Downmix multi-channel native audio and resample cleanly to 16 kHz mono int16 PCM."""
+    if not raw or (src_rate == VoiceEngine.RATE and src_ch == 1):
+        return raw
+    import numpy as _np
+    arr = _np.frombuffer(raw, dtype=_np.int16).astype(_np.float32)
+    if src_ch > 1:
+        trim = (arr.size // src_ch) * src_ch
+        if trim <= 0:
+            return b""
+        arr = arr[:trim].reshape(-1, src_ch).mean(axis=1)
+    if src_rate != VoiceEngine.RATE and arr.size > 1:
+        n_out = max(1, int(round(arr.size * float(VoiceEngine.RATE) / float(src_rate))))
+        arr = _np.interp(
+            _np.linspace(0.0, 1.0, num=n_out, endpoint=False),
+            _np.linspace(0.0, 1.0, num=arr.size, endpoint=False),
+            arr,
+        )
+    return _np.clip(arr, -32767.0, 32767.0).astype(_np.int16).tobytes()
+
+
 def list_input_devices(pa=None, force: bool = False) -> list[dict]:
-    """Enumerate available PyAudio input devices with smart selection scores (cached briefly)."""
+    """Enumerate available PyAudio input devices with native/16k probing and smart scoring."""
     if pa is None and not force:
         with _MIC_CACHE_LOCK:
             if _MIC_CACHE["devs"] and (time.time() - _MIC_CACHE["ts"]) < 4.0:
@@ -1568,28 +1632,58 @@ def list_input_devices(pa=None, force: bool = False) -> list[dict]:
                 ha = ""
             low = name.lower()
             hal = ha.lower()
+            nat_sr = int(round(float(d.get("defaultSampleRate", 48000.0) or 48000.0)))
             skip_probe = (
                 "wdm-ks" in hal
                 or any(k in low for k in ("sound mapper", "primary sound", "stereo mix", "pc speaker", "loopback", "what u hear", "wave out"))
             )
-            if skip_probe:
-                ok_16k = False
-            else:
-                try:
-                    ok_16k = bool(pa.is_format_supported(
-                        VoiceEngine.RATE, input_device=i, input_channels=1, input_format=_pyaudio.paInt16
-                    ))
-                except Exception:
-                    ok_16k = False
+            ok_16k = False
+            native_ok = False
+            cap_rate = 16000
+            cap_ch = 1
+            if not skip_probe:
+                # Probe native rate + channels first for WASAPI / Smart Sound arrays (16k/1ch often yields flat zeroes on SST)
+                probe_list = []
+                if "wasapi" in hal or ch >= 2:
+                    probe_list.append((nat_sr, min(max(1, ch), 2)))
+                    if ch > 2 and "mme" in hal:
+                        probe_list.append((nat_sr, min(ch, 4)))
+                    probe_list.append((nat_sr, 1))
+                probe_list.append((16000, 1))
+                for sr_try, ch_try in probe_list:
+                    try:
+                        if pa.is_format_supported(sr_try, input_device=i, input_channels=ch_try, input_format=_pyaudio.paInt16):
+                            if sr_try == 16000 and ch_try == 1:
+                                ok_16k = True
+                            else:
+                                native_ok = True
+                            if cap_rate == 16000 and cap_ch == 1 and not ok_16k:
+                                cap_rate, cap_ch = sr_try, ch_try
+                            elif native_ok and (sr_try > 16000 or ch_try > 1):
+                                cap_rate, cap_ch = sr_try, ch_try
+                            break
+                    except Exception:
+                        continue
+                if not ok_16k:
+                    try:
+                        ok_16k = bool(pa.is_format_supported(
+                            VoiceEngine.RATE, input_device=i, input_channels=1, input_format=_pyaudio.paInt16
+                        ))
+                    except Exception:
+                        ok_16k = False
+
+            usable = ok_16k or native_ok
             score = 0
             if any(k in low for k in ("sound mapper", "primary sound", "stereo mix", "pc speaker", "loopback", "what u hear", "wave out")):
                 score -= 300
             if "wdm-ks" in hal:
-                score -= 120
-            elif "directsound" in hal:
-                score += 12
+                score -= 150
+            elif "wasapi" in hal:
+                score += 45
             elif "mme" in hal:
-                score += 8
+                score += 28
+            elif "directsound" in hal:
+                score -= 25
             if any(k in low for k in ("hands-free", "bthhfenum", "ag audio", "headset", "bluetooth", "airpods", "buds")):
                 score -= 60
             elif any(k in low for k in ("microphone array", "smart sound", "intel", "realtek", "conexant", "yeti", "shure", "rode", "elgato", "usb", "webcam", "microphone")):
@@ -1598,7 +1692,7 @@ def list_input_devices(pa=None, force: bool = False) -> list[dict]:
                 score += 15
             if i == def_idx:
                 score += 3
-            if not ok_16k:
+            if not usable:
                 score -= 500
             out.append({
                 "index": i,
@@ -1606,8 +1700,10 @@ def list_input_devices(pa=None, force: bool = False) -> list[dict]:
                 "host_api": ha,
                 "channels": ch,
                 "rate": float(d.get("defaultSampleRate", 0.0) or 0.0),
+                "capture_rate": cap_rate,
+                "capture_ch": cap_ch,
                 "is_default": (i == def_idx),
-                "supported_16k": ok_16k,
+                "supported_16k": usable,
                 "score": score,
             })
         if own_pa:
@@ -1624,7 +1720,7 @@ def list_input_devices(pa=None, force: bool = False) -> list[dict]:
 
 
 def _select_input_device(pa) -> tuple[int | None, dict | None]:
-    """Select the highest-quality 16kHz input mic, avoiding Bluetooth Hands-Free SCO when an array/USB mic exists."""
+    """Select the highest-quality usable input mic, preferring native WASAPI/MME arrays over DirectSound/BT SCO."""
     devs = list_input_devices(pa)
     if not devs:
         return None, None
@@ -1639,7 +1735,10 @@ def _select_input_device(pa) -> tuple[int | None, dict | None]:
                 pref = None
     if isinstance(pref, int) and pref in by_idx and by_idx[pref]["supported_16k"]:
         return pref, by_idx[pref]
-    supported = [d for d in devs if d["supported_16k"]]
+    now = time.monotonic()
+    supported = [d for d in devs if d["supported_16k"] and _BAD_MIC_COOLDOWN.get(d["index"], 0.0) < now]
+    if not supported:
+        supported = [d for d in devs if d["supported_16k"]]
     if not supported:
         return None, None
     best = max(supported, key=lambda d: (d["score"], d["channels"], -d["index"]))
@@ -1683,29 +1782,42 @@ class VoiceEngine:
                 self._reopen.clear()
                 pa = pyaudio.PyAudio()
                 dev_idx, dev_info = _select_input_device(pa)
-                open_kw = dict(format=pyaudio.paInt16, channels=1, rate=self.RATE,
-                               input=True, frames_per_buffer=self.FRAME)
+                cap_rate = int((dev_info or {}).get("capture_rate") or self.RATE)
+                cap_ch = int((dev_info or {}).get("capture_ch") or 1)
+                cap_chunk = max(self.FRAME, int(round(cap_rate * 0.03)))
+                stream_rate, stream_ch = cap_rate, cap_ch
+                open_attempts = []
                 if dev_idx is not None:
-                    open_kw["input_device_index"] = dev_idx
-                try:
-                    stream = pa.open(**open_kw)
-                except Exception:
-                    if dev_idx is not None:
-                        if STATE.get("mic_index") == dev_idx:
-                            STATE["mic_index"] = None
-                        open_kw.pop("input_device_index", None)
-                        dev_idx, dev_info = None, None
-                        stream = pa.open(**open_kw)
-                    else:
-                        raise
+                    open_attempts.append((dev_idx, cap_rate, cap_ch))
+                    if (cap_rate, cap_ch) != (self.RATE, 1):
+                        open_attempts.append((dev_idx, self.RATE, 1))
+                open_attempts.append((None, self.RATE, 1))
+                last_open_err = None
+                for cand_idx, cand_sr, cand_ch in open_attempts:
+                    try:
+                        cand_chunk = max(self.FRAME, int(round(cand_sr * 0.03)))
+                        kw = dict(format=pyaudio.paInt16, channels=cand_ch, rate=cand_sr,
+                                  input=True, frames_per_buffer=cand_chunk)
+                        if cand_idx is not None:
+                            kw["input_device_index"] = cand_idx
+                        stream = pa.open(**kw)
+                        dev_idx, stream_rate, stream_ch = cand_idx, cand_sr, cand_ch
+                        if cand_idx is None:
+                            dev_info = None
+                        break
+                    except Exception as oe:
+                        last_open_err = oe
+                if stream is None:
+                    if STATE.get("mic_index") == dev_idx:
+                        STATE["mic_index"] = None
+                    raise last_open_err or RuntimeError("Could not open input stream")
                 dev_name = (dev_info or {}).get("name") or "System Default Mic"
                 host_api = (dev_info or {}).get("host_api") or "Default"
-                ch = (dev_info or {}).get("channels") or 1
                 STATE["mic_ok"] = True
                 STATE["mic_device"] = dev_name
-                log_comms("MIC", f"Bound [{dev_idx if dev_idx is not None else 'default'}] {dev_name} ({host_api}, ch={ch})")
+                log_comms("MIC", f"Bound [{dev_idx if dev_idx is not None else 'default'}] {dev_name} ({host_api}, {stream_rate}Hz/{stream_ch}ch -> 16kHz/1ch)")
                 add_log("MIC", f"Mic: {dev_name[:42]}")
-                self._loop(stream)
+                self._loop(stream, stream_rate=stream_rate, stream_ch=stream_ch, dev_idx=dev_idx)
                 reopen_req = self._reopen.is_set()
             except Exception as e:
                 STATE["mic_ok"] = False
@@ -1724,10 +1836,15 @@ class VoiceEngine:
                 if reopen_req and not self._stop.is_set():
                     time.sleep(0.15)
 
-    def _loop(self, stream):
+    def _loop(self, stream, stream_rate: int | None = None, stream_ch: int = 1, dev_idx: int | None = None):
         pre = deque(maxlen=self.PREROLL)
         frames: list[bytes] = []
         in_speech, starts, voiced, silence, n = False, 0, 0, 0, 0
+        dead_frames = 0
+        sr_read = int(stream_rate or self.RATE)
+        ch_read = max(1, int(stream_ch or 1))
+        chunk_read = self.FRAME if sr_read == self.RATE else max(self.FRAME, int(round(sr_read * 0.03)))
+        self.floor = 300.0
         early = (
             freefall_rt.EarlyTranscriber(
                 self.early_transcribe_fn,
@@ -1739,12 +1856,26 @@ class VoiceEngine:
             else None
         )
         while not self._stop.is_set() and not self._reopen.is_set():
-            data = stream.read(self.FRAME, exception_on_overflow=False)
-            rms = frame_rms(data)
+            raw = stream.read(chunk_read, exception_on_overflow=False)
+            data = _to_16k_mono_pcm(raw, sr_read, ch_read) if (sr_read != self.RATE or ch_read != 1) else raw
             n += 1
+            # Discard initial driver/buffer pops on real audio streams so floor/STT stays clean
+            if stream_rate is not None and n <= 8:
+                continue
+            rms = frame_rms(data)
             self.on_level(rms)
             speaking = self.is_speaking()
             muted = time.time() < self.mute_until
+            if stream_rate is not None and dev_idx is not None and STATE.get("mic_index") is None and not speaking and not muted:
+                if rms < 2.0:
+                    dead_frames += 1
+                    if dead_frames >= 200:
+                        _BAD_MIC_COOLDOWN[dev_idx] = time.monotonic() + 25.0
+                        log_comms("MIC_WARN", f"Device [{dev_idx}] yielded flat digital silence; switching microphone.")
+                        self.request_reopen()
+                        return
+                else:
+                    dead_frames = 0
             thr = max(self.SPEAK_ABS, self.floor * self.SPEAK_K) if speaking else max(self.MIN_ABS, self.floor * self.FLOOR_K)
             loud = rms > thr and not muted
 

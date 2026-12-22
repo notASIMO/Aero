@@ -703,3 +703,85 @@ def test_v92_final_audit_regressions(monkeypatch):
     # Mic menu sits directly under #war outside .hud-shell/.top backdrop-filter containing block
     assert ui_html.index('<div class="hud-shell">') < ui_html.index('<div class="mic-menu" id="mic-menu"')
 
+
+def test_v93_audio_routing_and_open_choice_prompt(monkeypatch):
+    import numpy as np
+
+    # 1. Native 48kHz 2ch downmix & resample to 16kHz 1ch (480 samples = 960 bytes)
+    raw_48k_2ch = np.full((1440, 2), 1200, dtype=np.int16).tobytes()
+    out_16k = main._to_16k_mono_pcm(raw_48k_2ch, 48000, 2)
+    assert len(out_16k) == 960
+    assert main.frame_rms(out_16k) > 1000.0
+
+    # 2. Muted default Bluetooth Headset is skipped in favor of unmuted Realtek Speaker
+    monkeypatch.setenv("AERO_SPEAKER_DEVICE", "")
+    monkeypatch.setattr(voice_engine, "_list_win_render_endpoints", lambda force=False: [
+        {"name": "Headset (Poly VFree 60 Series Hands-Free)", "default": True, "vol": 0.79, "mute": True},
+        {"name": "Headphones (Poly VFree 60 Series)", "default": False, "vol": 0.0, "mute": True},
+        {"name": "Speaker (Realtek(R) Audio)", "default": False, "vol": 0.54, "mute": False},
+    ])
+    fake_devs = [
+        {"name": "Headset (Poly VFree 60 Series H", "hostapi": 0, "max_output_channels": 8, "default_samplerate": 44100.0},
+        {"name": "Speaker (Realtek(R) Audio)", "hostapi": 0, "max_output_channels": 2, "default_samplerate": 44100.0},
+    ]
+    fake_sd = types.SimpleNamespace(
+        query_devices=lambda: fake_devs,
+        query_hostapis=lambda hi: {"name": "MME"},
+        check_output_settings=lambda **kw: None,
+    )
+    out_idx, out_sr, out_ch = voice_engine._pick_target_output_device(fake_sd, 22050, 1)
+    assert out_idx == 1 and out_sr == 22050 and out_ch == 1
+
+    # Output PCM adaptation 22050Hz 1ch -> 48000Hz 2ch
+    mono_arr = np.full((2205, 1), 1000, dtype=np.int16)
+    adapted = voice_engine._adapt_output_pcm(mono_arr, 22050, 48000, 2)
+    assert adapted.shape == (4800, 2)
+
+    # 3. transcribe() uses local session (no NoneType _http crash) & hits offline whisper on Groq 429
+    monkeypatch.setattr(main, "_http", None)
+    monkeypatch.setattr(main, "get_groq_key", lambda: "gsk_" + "x" * 24)
+    monkeypatch.setattr(main, "get_gemini_key", lambda: "")
+    monkeypatch.setattr(main, "pick_stt_model", lambda: "whisper-large-v3-turbo")
+    monkeypatch.setattr(main, "stt_candidates", lambda k: [])
+    class _Sess429:
+        def post(self, *a, **k):
+            return _Resp(429, {"error": {"message": "rate limit"}}, {"retry-after": "5"})
+    monkeypatch.setattr(main, "_get_http_session", lambda: _Sess429())
+    monkeypatch.setattr(main, "_transcribe_local_whisper", lambda p, r: "open brave offline")
+    assert main.transcribe(b"\x01\x00" * 8000, 16000) == "open brave offline"
+
+    # 4. Open existing tab/window check prompts user first, then executes choice cleanly
+    brain.reset_conversation()
+    monkeypatch.setattr(brain, "get_groq_key", lambda: "gsk_" + "x" * 24)
+    monkeypatch.setattr(brain, "get_gemini_key", lambda: "")
+    monkeypatch.setattr(brain, "find_existing_open_target", lambda k, t: {
+        "kind": k, "target": t, "hwnd": 999, "title": "Home - YouTube", "tab_name": "Home - YouTube", "other_desktop": True, "label": "youtube.com"
+    })
+    activated = []
+    fresh_launched = []
+    monkeypatch.setattr(brain, "activate_existing_open_target", lambda m: activated.append(m["hwnd"]) or "Switched to your open tab (Home - YouTube).")
+    monkeypatch.setattr(brain, "_run_fresh_open", lambda n, a: fresh_launched.append((n, a)) or "Opened a fresh tab.")
+    monkeypatch.setattr(brain, "llm_turn", lambda msgs, key, stream_cb=None: {
+        "content": "", "tool_calls": [{"function": {"name": "web_action", "arguments": '{"action":"open_url","query":"https://www.youtube.com"}'}}],
+        "model": "llama-3.3-70b-versatile", "ms": 20, "error": "",
+    })
+    ask_reply = brain.process_directive("open youtube", lambda *a: None, lambda: None)
+    assert "already open" in ask_reply.lower() and "fresh" in ask_reply.lower()
+    assert not activated and not fresh_launched
+
+    # Follow-up "switch to that tab" switches directly without hitting LLM again
+    monkeypatch.setattr(brain, "llm_turn", lambda *a, **k: pytest.fail("Should resolve pending open choice directly"))
+    switch_reply = brain.process_directive("switch to that one", lambda *a: None, lambda: None)
+    assert activated == [999] and "switched" in switch_reply.lower()
+
+    # Fresh choice round-trip
+    monkeypatch.setattr(brain, "llm_turn", lambda msgs, key, stream_cb=None: {
+        "content": "", "tool_calls": [{"function": {"name": "app_control", "arguments": '{"action":"launch","target":"Brave"}'}}],
+        "model": "llama-3.3-70b-versatile", "ms": 20, "error": "",
+    })
+    ask_app = brain.process_directive("open brave", lambda *a: None, lambda: None)
+    assert "already open" in ask_app.lower()
+    fresh_reply = brain.process_directive("open a fresh one", lambda *a: None, lambda: None)
+    assert fresh_launched == [("app_control", {"action": "launch", "target": "Brave"})] and "fresh" in fresh_reply.lower()
+    brain.reset_conversation()
+

@@ -2266,7 +2266,209 @@ def discover_start_menu_apps() -> list[dict]:
     return found
 
 
-def launch_app(app_name: str) -> str:
+_BROWSER_EXES = ("brave.exe", "brave", "chrome.exe", "chrome", "msedge.exe", "msedge")
+
+
+def _all_browser_windows() -> list[tuple[dict, object]]:
+    """Return all browser windows across all desktops sorted current-desktop & unminimized first."""
+    cands = []
+    for w in list_top_windows():
+        title = (w.get("title") or "").strip()
+        if not title or "aeroos" in title.lower():
+            continue
+        tlow = title.lower()
+        if tlow.startswith("devtools"):
+            continue
+        pname = _pid_name(w.get("pid", 0))
+        is_browser = (
+            pname in _BROWSER_EXES
+            or ("chrome_widgetwin" in (w.get("cls") or "").lower() and any(b in tlow for b in ("- brave", "- google chrome", "- microsoft edge")))
+        )
+        if not is_browser:
+            continue
+        iconic = bool(IS_WIN and user32.IsIconic(w["hwnd"]))
+        if not iconic:
+            rect = _hwnd_rect(w["hwnd"])
+            if not rect or (rect[2] - rect[0]) < 120 or (rect[3] - rect[1]) < 80:
+                continue
+        cands.append((w, iconic))
+    cands.sort(key=lambda item: (1 if item[0].get("cloaked") else 0, 1 if item[1] else 0))
+    out: list[tuple[dict, object]] = []
+    for w, _iconic in cands:
+        try:
+            ctrl = _uia_ctrl_from_handle(w["hwnd"])
+            if ctrl is not None:
+                out.append((w, ctrl))
+        except Exception:
+            continue
+    return out
+
+
+def _resolve_app_exe_stems(app_name: str) -> set[str]:
+    ql = (app_name or "").strip().lower()
+    stems: set[str] = set()
+    if ql:
+        stems.add(re.sub(r"\.exe$", "", ql))
+    cmd = _APP_ALIASES.get(ql, "")
+    if cmd and not cmd.endswith(":"):
+        first = shlex.split(cmd, posix=False)[0] if " " in cmd else cmd
+        base = os.path.basename(first).lower()
+        if base:
+            stems.add(re.sub(r"\.exe$", "", base))
+    if ql in ("vscode", "vs code", "visual studio code"):
+        stems.add("code")
+    return stems
+
+
+def find_existing_open_target(kind: str, target: str) -> dict | None:
+    """Check across all desktops, windows, and browser tabs whether target is already open."""
+    if not IS_WIN:
+        return None
+    k = (kind or "").strip().lower()
+    raw = (target or "").strip()
+    if not raw:
+        return None
+
+    if k == "app":
+        ql = raw.lower()
+        stems = _resolve_app_exe_stems(raw)
+        cands: list[tuple[int, dict]] = []
+        for w in list_top_windows():
+            title = (w.get("title") or "").strip()
+            if not title or "aeroos" in title.lower():
+                continue
+            tlow = title.lower()
+            pname = _pid_name(w.get("pid", 0))
+            pstem = re.sub(r"\.exe$", "", pname)
+            if ql == "antigravity" and "antigravity" not in tlow and pstem != "antigravity":
+                continue
+            if ql in ("vscode", "vs code", "visual studio code") and "antigravity" in tlow:
+                continue
+            exe_hit = bool(pstem and pstem in stems)
+            word_hit = bool(re.search(r"\b" + re.escape(ql) + r"\b", tlow)) or title_score(ql, tlow) >= 0.72
+            if exe_hit or word_hit:
+                iconic = bool(user32.IsIconic(w["hwnd"]))
+                rank = (1 if w.get("cloaked") else 0) * 4 + (1 if iconic else 0) * 2 + (0 if exe_hit else 1)
+                cands.append((rank, {
+                    "kind": "app",
+                    "target": raw,
+                    "hwnd": w["hwnd"],
+                    "title": title,
+                    "other_desktop": bool(w.get("cloaked")),
+                    "minimized": iconic,
+                    "label": raw,
+                }))
+        if cands:
+            cands.sort(key=lambda item: item[0])
+            return cands[0][1]
+        return None
+
+    # URL or known site check (scans active omnibox & tab titles without stealing active tab)
+    site_cfg = SITES.get(ql := raw.lower(), {})
+    url_str = site_cfg.get("home") or normalize_url(raw)
+    try:
+        parsed = urllib.parse.urlparse(url_str)
+        hn = (parsed.hostname or "").lower().rstrip(".")
+        path_slug = next((p.lower() for p in parsed.path.split("/") if len(p) >= 3), "")
+    except Exception:
+        hn, path_slug = ql, ""
+    stem = re.sub(r"^(?:www|open|app|mail|m)\.", "", hn).split(".")[0] if hn else ql
+    hints = tuple(dict.fromkeys([h for h in (hn, stem, *(site_cfg.get("hints", ()))) if h and len(h) >= 3]))
+
+    for w, ctrl in _all_browser_windows():
+        u = omnibox_url(ctrl).lower()
+        t = _page_title(ctrl).lower()
+        wt = (w.get("title") or "").lower()
+        if u and hn and _url_matches_host(u, hn):
+            return {
+                "kind": k,
+                "target": raw,
+                "url": url_str,
+                "hwnd": w["hwnd"],
+                "title": _page_title(ctrl) or w.get("title", ""),
+                "tab_name": _page_title(ctrl) or "",
+                "other_desktop": bool(w.get("cloaked")),
+                "label": raw if k == "site" else (hn or raw),
+            }
+        # Probe background tab strip names without switching active tab!
+        for tb in tab_items(ctrl):
+            nm = ctrl_name(tb).strip()
+            nm_low = nm.lower()
+            if not nm_low:
+                continue
+            if path_slug and path_slug in nm_low and (stem in nm_low or hn in nm_low):
+                matched_tab = True
+            elif any(h in nm_low for h in (hn,) if h):
+                matched_tab = True
+            elif stem and re.search(r"\b" + re.escape(stem) + r"\b", nm_low) and not any(doc_w in nm_low for doc_w in ("api docs", "developer", "documentation")):
+                matched_tab = True
+            else:
+                matched_tab = False
+            if matched_tab:
+                return {
+                    "kind": k,
+                    "target": raw,
+                    "url": url_str,
+                    "hwnd": w["hwnd"],
+                    "title": nm,
+                    "tab_name": nm,
+                    "other_desktop": bool(w.get("cloaked")),
+                    "label": raw if k == "site" else (hn or raw),
+                }
+        if not u and any(re.search(r"\b" + re.escape(h) + r"\b", wt) for h in hints):
+            return {
+                "kind": k,
+                "target": raw,
+                "url": url_str,
+                "hwnd": w["hwnd"],
+                "title": w.get("title", ""),
+                "tab_name": "",
+                "other_desktop": bool(w.get("cloaked")),
+                "label": raw if k == "site" else (hn or raw),
+            }
+
+    # For site aliases (like 'spotify'), also check desktop app window
+    if k == "site" and stem:
+        app_hit = find_existing_open_target("app", raw)
+        if app_hit:
+            return app_hit
+    return None
+
+
+def activate_existing_open_target(match: dict | None) -> str:
+    """Switch desktop (if needed), focus window, and select matching browser tab."""
+    if not match or not IS_WIN:
+        return "I couldn't find that open window anymore."
+    hwnd = int(match.get("hwnd") or 0)
+    label = str(match.get("tab_name") or match.get("title") or match.get("label") or "that window")
+    if match.get("other_desktop") and hwnd:
+        try:
+            import pyvda
+            pyvda.AppView(hwnd).desktop.go()
+            time.sleep(0.15)
+        except Exception:
+            pass
+    if hwnd:
+        focus_hwnd(hwnd)
+    tab_name = str(match.get("tab_name") or "").strip()
+    if tab_name and hwnd:
+        try:
+            ctrl = _uia_ctrl_from_handle(hwnd)
+            if ctrl is not None:
+                tabs = tab_items(ctrl)
+                exact = next((t for t in tabs if ctrl_name(t).strip() == tab_name), None)
+                if exact is None:
+                    tl = tab_name.lower()
+                    exact = next((t for t in tabs if tl in ctrl_name(t).strip().lower()), None)
+                if exact is not None:
+                    select_tab(exact)
+        except Exception:
+            pass
+    kind_noun = "tab" if tab_name else "window"
+    return f"Switched to your open {kind_noun} ({label[:48]})."
+
+
+def launch_app(app_name: str, force_new_window: bool = False) -> str:
     """Launch a Windows application by alias, Start Menu shortcut fuzzy match, or URI."""
     q = (app_name or "").strip()
     if not q:
@@ -2278,9 +2480,12 @@ def launch_app(app_name: str) -> str:
             if cmd.endswith(":"):
                 os.startfile(cmd)
             elif os.path.exists(cmd):
-                subprocess.Popen([cmd], creationflags=CREATE_NO_WINDOW)
+                args_list = [cmd, "--new-window"] if (force_new_window and ql in ("brave", "chrome", "edge")) else [cmd]
+                subprocess.Popen(args_list, creationflags=CREATE_NO_WINDOW)
             else:
                 parts = shlex.split(cmd, posix=False)
+                if force_new_window and ql in ("brave", "chrome", "edge", "vscode", "vs code", "visual studio code"):
+                    parts.append("--new-window")
                 subprocess.Popen(parts, creationflags=CREATE_NO_WINDOW)
             return f"Opened {q}, sir."
         except Exception as e:
