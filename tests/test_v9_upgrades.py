@@ -694,5 +694,12 @@ def test_v92_final_audit_regressions(monkeypatch):
     assert "'workbench.action.terminal.'" not in bridge_ts
     ui_html = open(os.path.join(main.BASE_DIR, "ui.html"), encoding="utf-8").read()
     assert "pow((dr-" not in ui_html
-    assert ui_html.index('<div class="mid">') < ui_html.index('<div class="mic-menu" id="mic-menu"')
+    assert "\u00a4" not in ui_html and "currentMedia&&currentMedia.active&&currentMedia.playing" in ui_html
+    assert "replace(/</g,'&lt;')" in ui_html
+    assert "return pywebview.api[f](...a)" in ui_html
+    assert 'data-theme="astral"' in ui_html
+    for tok in ("setGalaxyTheme", "toggleChatHeight", "toggleSwarmDrawer", "open_antigravity", "hud-clock"):
+        assert tok in ui_html
+    # Mic menu sits directly under #war outside .hud-shell/.top backdrop-filter containing block
+    assert ui_html.index('<div class="hud-shell">') < ui_html.index('<div class="mic-menu" id="mic-menu"')
 
