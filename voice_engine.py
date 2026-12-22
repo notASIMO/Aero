@@ -1,8 +1,8 @@
-"""Ultra-low-latency streaming TTS engine for Aero OS (Jarvis, Ultron, and Edge/WinRT/SAPI fallbacks).
+"""Ultra-low-latency streaming TTS engine for Aero OS (Miss Minutes, Jarvis, Ultron, and Edge/WinRT/SAPI).
 
 Uses in-memory Piper ONNX synthesis streamed directly to sounddevice as int16 PCM
-(zero disk MP3 writes) with ~20ms barge-in polling and exact first-frame `on_audio_start`
-synchronization.
+(zero disk MP3 writes) with ~20ms barge-in polling, human spoken-text normalization,
+and exact first-frame `on_audio_start` synchronization.
 """
 
 from __future__ import annotations
@@ -28,12 +28,25 @@ TTS_CACHE_DIR = os.path.join(BASE_DIR, ".tts_cache")
 POWERSHELL_EXE = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
 CREATE_NO_WINDOW = 0x08000000
 
-DEFAULT_PERSONA = "jarvis"
-EDGE_VOICE = "en-GB-OliverNeural"
-EDGE_RATE = "+18%"
-EDGE_PITCH = "-10Hz"
+DEFAULT_PERSONA = "miss_minutes"
+EDGE_VOICE = "en-US-EmmaNeural"
+EDGE_RATE = "+10%"
+EDGE_PITCH = "+14Hz"
+_EDGE_PROFILES = {
+    "miss_minutes": ("en-US-EmmaNeural", "+10%", "+14Hz"),
+    "jarvis": ("en-GB-OliverNeural", "+18%", "-10Hz"),
+    "ultron": ("en-US-GuyNeural", "+6%", "-18Hz"),
+    "edge": ("en-US-EmmaNeural", "+10%", "+14Hz"),
+    "oliver": ("en-GB-OliverNeural", "+18%", "-10Hz"),
+}
 
-_VALID_PERSONAS = {"jarvis", "ultron", "edge", "oliver"}
+_VALID_PERSONAS = {"miss_minutes", "jarvis", "ultron", "edge", "oliver"}
+_MISS_MINUTES_CANDIDATES = (
+    "en_US-amy-medium.onnx",
+    "en_US-kristin-medium.onnx",
+    "en_US-lessac-high.onnx",
+    "en_GB-jarvis-high.onnx",
+)
 _JARVIS_CANDIDATES = ("en_GB-jarvis-high.onnx", "en_GB-alan-low.onnx")
 _ULTRON_CANDIDATES = ("en_US-ryan-low.onnx", "en_US-ryan-medium.onnx", "en_GB-jarvis-high.onnx")
 
@@ -46,12 +59,14 @@ _warm_started = False
 
 
 def _normalize_persona(persona: Optional[str]) -> str:
-    p = (persona or "").strip().lower()
+    p = (persona or "").strip().lower().replace("-", "_").replace(" ", "_")
     if p in _VALID_PERSONAS:
         return p
+    if p in ("missminutes", "minutes", "tva", "loki", "default", "miss"):
+        return "miss_minutes"
     if p in ("baritone", "dark", "robot"):
         return "ultron"
-    if p in ("british", "default"):
+    if p in ("british",):
         return "jarvis"
     return DEFAULT_PERSONA
 
@@ -68,7 +83,7 @@ def set_persona(persona: str) -> str:
     chosen = _normalize_persona(persona)
     with _persona_lock:
         _active_persona = chosen
-    if chosen in ("jarvis", "ultron"):
+    if chosen in ("miss_minutes", "jarvis", "ultron"):
         warm_up(blocking=False)
     return chosen
 
@@ -91,7 +106,9 @@ def _find_model_path(candidates: tuple[str, ...]) -> Optional[str]:
 def _resolve_model_for_persona(persona: str) -> Optional[str]:
     if persona == "ultron":
         return _find_model_path(_ULTRON_CANDIDATES)
-    return _find_model_path(_JARVIS_CANDIDATES)
+    if persona == "jarvis":
+        return _find_model_path(_JARVIS_CANDIDATES)
+    return _find_model_path(_MISS_MINUTES_CANDIDATES)
 
 
 def _load_piper_voice(model_path: str):
@@ -108,6 +125,7 @@ def _load_piper_voice(model_path: str):
 
 ULTRON_LENGTH_SCALE = 0.90
 JARVIS_LENGTH_SCALE = 1.0 / 1.06
+MISS_MINUTES_LENGTH_SCALE = 0.89
 
 
 def _warm_worker(persona: str) -> None:
@@ -119,7 +137,11 @@ def _warm_worker(persona: str) -> None:
             return
         voice = _load_piper_voice(model_path)
         from piper_tts import SynthesisConfig
-        cfg = SynthesisConfig(length_scale=JARVIS_LENGTH_SCALE if persona == "jarvis" else ULTRON_LENGTH_SCALE)
+        scale = (
+            MISS_MINUTES_LENGTH_SCALE if persona == "miss_minutes"
+            else (JARVIS_LENGTH_SCALE if persona == "jarvis" else ULTRON_LENGTH_SCALE)
+        )
+        cfg = SynthesisConfig(length_scale=scale)
         for _ in voice.synthesize("ok", cfg):
             break
     except Exception:
@@ -138,15 +160,117 @@ def warm_up(blocking: bool = False) -> None:
     t.start()
 
 
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.I)
+_SCHEMELESS_URL_RE = re.compile(
+    r"\b(?:www\.[a-z0-9-]+(?:\.[a-z]{2,})+|(?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|dev|edu|gov|co|in|app|gg))(?:/[^\s<>\"'\)\]]*)?",
+    re.I,
+)
+_WIN_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\|\\\\[^\s\\]+\\)(?:[^\r\n\\/:*?\"<>|]+\\)*[^\s\\/:*?\"<>|\r\n,;\)\]]+"
+)
+_POSIX_PATH_RE = re.compile(r"(?<!\w)/(?:[\w.\-]+/)+[^\s<>\"'\)\],;]+")
+_HOTKEY_RE = re.compile(r"\b(?:ctrl|control|alt|shift|win|cmd)(?:\s*\+\s*[a-z0-9_]+)+", re.I)
+_SNAKE_ID_RE = re.compile(r"\b([a-z]{2,}(?:_[a-z0-9]{2,})+)\b")
+_VER_RE = re.compile(r"\bv(\d+)\.(\d+)(?:\.(\d+))?\b", re.I)
+_MS_UNIT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*ms\b", re.I)
+_HUD_SEP_RE = re.compile(r"\s*(?://+|::|\||->|=>)\s*")
+
+
+def humanize_for_speech(text: str) -> str:
+    """Convert screen dumps, paths, URLs, hotkeys, and snake_case into natural conversational speech."""
+    s = str(text or "")
+    if not s.strip():
+        return ""
+    s = s.replace("\u202f", " ").replace("\u00a0", " ").replace("\u2014", ", ").replace("\u2013", ", ")
+    # Markdown links [Label](url) -> Label
+    s = _MD_LINK_RE.sub(r"\1", s)
+    # Strip markdown formatting markers first while preserving underscores until paths/snake_case finish
+    s = re.sub(r"[*#`~]", "", s)
+
+    # Full URLs -> readable domain only (preserve trailing sentence punctuation)
+    def _url_sub(m: re.Match) -> str:
+        full = m.group(0)
+        raw = full.rstrip(".,;:!?")
+        trail = full[len(raw):]
+        host = re.sub(r"^https?://(?:www\.)?", "", raw, flags=re.I).split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        return (host.replace(".", " dot ") if host else "that link") + trail
+
+    s = _URL_RE.sub(_url_sub, s)
+
+    # Windows paths (supports spaces/parens like Program Files (x86) + UNC shares) -> readable filename
+    def _win_path_sub(m: re.Match) -> str:
+        full = m.group(0)
+        raw = full.rstrip(".,;:!?")
+        trail = full[len(raw):]
+        base = raw.rsplit("\\", 1)[-1] or "that file"
+        return base.replace(".", " dot ").replace("_", " ") + trail
+
+    s = _WIN_PATH_RE.sub(_win_path_sub, s)
+
+    # POSIX paths -> readable filename (preserve trailing punctuation)
+    def _posix_path_sub(m: re.Match) -> str:
+        full = m.group(0)
+        raw = full.rstrip(".,;:!?")
+        trail = full[len(raw):]
+        base = raw.rsplit("/", 1)[-1] or "file"
+        return base.replace(".", " dot ").replace("_", " ") + trail
+
+    s = _POSIX_PATH_RE.sub(_posix_path_sub, s)
+
+    # Schemeless domains/URLs (e.g., github.com/user/repo, www.youtube.com/watch)
+    def _domain_sub(m: re.Match) -> str:
+        full = m.group(0)
+        raw = full.rstrip(".,;:!?")
+        trail = full[len(raw):]
+        host = re.sub(r"^www\.", "", raw, flags=re.I).split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        return (host.replace(".", " dot ") if host else raw) + trail
+
+    s = _SCHEMELESS_URL_RE.sub(_domain_sub, s)
+
+    # Hotkeys: Ctrl+Alt+T -> Control Alt T (without swallowing trailing whitespace)
+    def _hk_sub(m: re.Match) -> str:
+        parts = [p.strip() for p in m.group(0).split("+") if p.strip()]
+        spoken = []
+        for p in parts:
+            pl = p.lower()
+            spoken.append("Control" if pl in ("ctrl", "control") else ("Windows" if pl in ("win", "cmd") else p.capitalize()))
+        return " ".join(spoken)
+
+    s = _HOTKEY_RE.sub(_hk_sub, s)
+
+    # snake_case tool/symbol names -> natural spaced words BEFORE removing standalone markdown _italics_
+    s = _SNAKE_ID_RE.sub(lambda m: m.group(1).replace("_", " "), s)
+    s = re.sub(r"(?:^|(?<=\s))_+|_+(?=$|[\s.,;:!?])", "", s)
+    s = s.replace("_", " ")
+
+    # Version tags: v9.2 -> version 9 point 2
+    s = _VER_RE.sub(lambda m: f"version {m.group(1)} point {m.group(2)}" + (f" point {m.group(3)}" if m.group(3) else ""), s)
+    # Units / symbols
+    s = _MS_UNIT_RE.sub(r"\1 milliseconds", s)
+    s = re.sub(r"(\d+)\s*%", r"\1 percent", s)
+    s = s.replace("&", " and ")
+    # HUD chrome separators -> natural pause comma
+    s = _HUD_SEP_RE.sub(", ", s)
+    # Clean stray brackets/control chars while preserving speech punctuation and contractions
+    s = re.sub(r"[\[\]{}<>|\\^]", " ", s)
+    s = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", s)
+    s = re.sub(r",\s*,+", ", ", s)
+    s = re.sub(r"\s+([,.;!?])", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    # Ensure final punctuation so prosody finishes cleanly
+    if s and s[-1] not in ".!?":
+        s += "."
+    return s
+
+
 def _clean_text(text: str) -> str:
-    cleaned = re.sub(r"[*#`_~]", "", text or "")
-    cleaned = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    return humanize_for_speech(text)
 
 
-def _split_clauses(text: str) -> list[str]:
+def _split_clauses(text: str, already_clean: bool = False) -> list[str]:
     """Split text into short natural clauses for low time-to-first-audio streaming."""
-    clean = _clean_text(text)
+    clean = str(text or "").strip() if already_clean else _clean_text(text)
     if not clean:
         return []
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean) if s.strip()]
@@ -165,6 +289,31 @@ def _split_clauses(text: str) -> list[str]:
         else:
             merged.append(c)
     return merged or [clean]
+
+
+class MissMinutesDspProcessor:
+    """Stateful bright warm vocal processor giving Miss Minutes her lively cheerful clock-mascot timbre."""
+
+    def __init__(self, sample_rate: int, pitch_factor: float = 1.07):
+        self.sample_rate = max(8000, int(sample_rate))
+        self.pitch_factor = pitch_factor
+        self._prev_sample = 0.0
+
+    def process(self, audio_float: np.ndarray) -> np.ndarray:
+        x = np.asarray(audio_float, dtype=np.float32)
+        if x.size < 16:
+            return x
+        # Gentle smooth pitch lift (1.07x) + crisp warm vocal presence without ringing
+        out_len = max(1, int(round(x.size / self.pitch_factor)))
+        src_idx = np.linspace(0.0, float(x.size - 1), out_len, dtype=np.float32)
+        pitched = np.interp(src_idx, np.arange(x.size, dtype=np.float32), x).astype(np.float32)
+        # Subtle first-order presence emphasis (de-muffles medium model slightly)
+        prev = np.empty_like(pitched)
+        prev[0] = self._prev_sample
+        prev[1:] = pitched[:-1]
+        self._prev_sample = float(pitched[-1])
+        bright = pitched + 0.14 * (pitched - prev)
+        return np.clip(bright * 0.96, -1.0, 1.0).astype(np.float32)
 
 
 class UltronDspProcessor:
@@ -370,8 +519,11 @@ def _speak_piper(
     voice = _load_piper_voice(model_path)
     from piper_tts import SynthesisConfig
 
-    length_scale = JARVIS_LENGTH_SCALE if persona == "jarvis" else ULTRON_LENGTH_SCALE
-    syn_cfg = SynthesisConfig(length_scale=length_scale)
+    scale = (
+        MISS_MINUTES_LENGTH_SCALE if persona == "miss_minutes"
+        else (JARVIS_LENGTH_SCALE if persona == "jarvis" else ULTRON_LENGTH_SCALE)
+    )
+    syn_cfg = SynthesisConfig(length_scale=scale)
     clauses = _split_clauses(text)
     if not clauses:
         return False
@@ -390,6 +542,7 @@ def _speak_piper(
 
     def _producer() -> None:
         dsp: Optional[UltronDspProcessor] = None
+        mm_dsp: Optional[MissMinutesDspProcessor] = None
         last_sr = 0
         try:
             for clause in clauses:
@@ -404,6 +557,14 @@ def _speak_piper(
                         if dsp is None or dsp.sample_rate != sr:
                             dsp = UltronDspProcessor(sr)
                         processed = dsp.process(chunk.audio_float_array)
+                        pcm = _float_to_int16(processed)
+                    elif persona == "miss_minutes":
+                        # Only pitch-shift if using a non-female fallback model; native Amy/Kristin stays warm + bright
+                        base_name = os.path.basename(model_path).lower()
+                        pitch_k = 1.18 if ("jarvis" in base_name or "ryan" in base_name) else 1.05
+                        if mm_dsp is None or mm_dsp.sample_rate != sr:
+                            mm_dsp = MissMinutesDspProcessor(sr, pitch_factor=pitch_k)
+                        processed = mm_dsp.process(chunk.audio_float_array)
                         pcm = _float_to_int16(processed)
                     else:
                         pcm = chunk.audio_int16_array
@@ -458,6 +619,7 @@ def _speak_edge_tts(
     text: str,
     interrupt_event: threading.Event,
     on_audio_start: Optional[Callable[[], None]] = None,
+    persona: str = DEFAULT_PERSONA,
 ) -> bool:
     import edge_tts
     import pygame
@@ -473,6 +635,7 @@ def _speak_edge_tts(
     tmp_dir = tempfile.gettempdir()
     audio_q: "queue.Queue[tuple[str, object]]" = queue.Queue(maxsize=4)
     stop_prod = threading.Event()
+    e_voice, e_rate, e_pitch = _EDGE_PROFILES.get(persona, (EDGE_VOICE, EDGE_RATE, EDGE_PITCH))
 
     class _StopFlag:
         def is_set(self) -> bool:
@@ -485,7 +648,7 @@ def _speak_edge_tts(
         loop = asyncio.new_event_loop()
         try:
             loop.run_until_complete(
-                edge_tts.Communicate(sentence, EDGE_VOICE, rate=EDGE_RATE, pitch=EDGE_PITCH).save(path)
+                edge_tts.Communicate(sentence, e_voice, rate=e_rate, pitch=e_pitch).save(path)
             )
         finally:
             loop.close()
@@ -578,6 +741,7 @@ def _speak_winrt(
     if not clean:
         return False
 
+    import ctypes
     import winsdk.windows.media.speechsynthesis as ss
     import winsdk.windows.storage.streams as st
 
@@ -591,11 +755,25 @@ def _speak_winrt(
         reader.read_bytes(buf)
         return bytes(buf)
 
-    loop = asyncio.new_event_loop()
+    com_inited = False
     try:
-        wav_bytes = loop.run_until_complete(_synth_wav())
+        try:
+            ole32 = ctypes.OleDLL("ole32")
+            hr = ole32.CoInitializeEx(None, 0)
+            com_inited = hr in (0, 1)
+        except Exception:
+            com_inited = False
+        loop = asyncio.new_event_loop()
+        try:
+            wav_bytes = loop.run_until_complete(_synth_wav())
+        finally:
+            loop.close()
     finally:
-        loop.close()
+        if com_inited:
+            try:
+                ctypes.OleDLL("ole32").CoUninitialize()
+            except Exception:
+                pass
 
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         sr = wf.getframerate()
@@ -730,7 +908,7 @@ def speak_text(
 
     if chosen in ("edge", "oliver"):
         chain = [
-            ("edge_tts", lambda: _speak_edge_tts(clean, ev, on_audio_start=on_audio_start)),
+            ("edge_tts", lambda: _speak_edge_tts(clean, ev, on_audio_start=on_audio_start, persona=chosen)),
             ("piper", lambda: _speak_piper(clean, DEFAULT_PERSONA, ev, on_audio_start=on_audio_start)),
             ("winrt", lambda: _speak_winrt(clean, ev, on_audio_start=on_audio_start)),
             ("powershell", lambda: _speak_powershell(clean, ev, on_audio_start=on_audio_start)),
@@ -738,7 +916,7 @@ def speak_text(
     else:
         chain = [
             ("piper", lambda: _speak_piper(clean, chosen, ev, on_audio_start=on_audio_start)),
-            ("edge_tts", lambda: _speak_edge_tts(clean, ev, on_audio_start=on_audio_start)),
+            ("edge_tts", lambda: _speak_edge_tts(clean, ev, on_audio_start=on_audio_start, persona=chosen)),
             ("winrt", lambda: _speak_winrt(clean, ev, on_audio_start=on_audio_start)),
             ("powershell", lambda: _speak_powershell(clean, ev, on_audio_start=on_audio_start)),
         ]

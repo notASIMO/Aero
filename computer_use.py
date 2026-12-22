@@ -121,6 +121,7 @@ def log_comms(speaker: str, text: str) -> None:
 
 
 _GEMINI_KEY_RE = re.compile(r"(AIza[0-9A-Za-z_\-]{20,})")
+_GROQ_KEY_RE = re.compile(r"(gsk_[A-Za-z0-9_\-]{20,})")
 
 
 def get_gemini_key() -> str:
@@ -148,6 +149,31 @@ def get_gemini_key() -> str:
             m_key = _GEMINI_KEY_RE.search(raw)
             if m_key:
                 os.environ["GEMINI_API_KEY"] = m_key.group(1)
+                return m_key.group(1)
+        except Exception:
+            pass
+    return ""
+
+
+def get_groq_key() -> str:
+    """Read GROQ_API_KEY from brain, environment, or .env for Freefall vision fallback."""
+    brain_mod = sys.modules.get("brain")
+    if brain_mod is not None and hasattr(brain_mod, "get_groq_key"):
+        try:
+            k = (brain_mod.get_groq_key() or "").strip()
+            if k:
+                return k
+        except Exception:
+            pass
+    env_val = os.environ.get("GROQ_API_KEY", "").strip().strip("\"'")
+    if env_val:
+        return env_val
+    if os.path.exists(ENV_FILE):
+        try:
+            raw = open(ENV_FILE, "r", encoding="utf-8-sig", errors="ignore").read()
+            m_key = _GROQ_KEY_RE.search(raw)
+            if m_key:
+                os.environ["GROQ_API_KEY"] = m_key.group(1)
                 return m_key.group(1)
         except Exception:
             pass
@@ -1078,15 +1104,91 @@ def _post_gemini_with_thinking_retry(
     return r
 
 
+def _request_groq_cu_step(prompt: str, b64_jpeg: str, groq_key: str) -> tuple[list[dict[str, Any]], str, str]:
+    """Query Groq multimodal vision models for Freefall/Skydive JSON action steps without Gemini quota."""
+    brain_mod = sys.modules.get("brain")
+    if brain_mod is None:
+        try:
+            import brain as brain_mod  # type: ignore
+        except Exception:
+            brain_mod = None
+    if brain_mod is not None and hasattr(brain_mod, "_pick_vision_models"):
+        vis_models = [m for m in brain_mod._pick_vision_models(groq_key) if _cu_is_usable(m)]
+    else:
+        vis_models = [
+            m for m in ("meta-llama/llama-4-scout-17b-16e-instruct", "meta-llama/llama-4-maverick-17b-128e-instruct")
+            if _cu_is_usable(m)
+        ]
+    if not vis_models:
+        return [], "", "No Groq vision model available."
+
+    last_err = ""
+    for model in vis_models:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": _JSON_SYSTEM_PROMPT},
+                {"role": "user", "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_jpeg}"}},
+                ]},
+            ],
+            "temperature": 0.15,
+            "max_tokens": 480,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                json=body,
+                timeout=14,
+            )
+            if r.status_code == 400 and ("response_format" in (r.text or "").lower() or "json_object" in (r.text or "").lower()):
+                body.pop("response_format", None)
+                r = requests.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                    json=body,
+                    timeout=14,
+                )
+            if r.status_code == 200:
+                txt = (r.json()["choices"][0]["message"].get("content") or "").strip()
+                parsed = _parse_json_actions_text(txt)
+                if parsed is not None:
+                    acts, summary = parsed
+                    if acts or summary:
+                        return acts, summary, ""
+                last_err = f"non-JSON vision reply from {model}: {txt[:90]}"
+                log_comms("SKYDIVE", f"groq:{model} {last_err}")
+                continue
+            last_err = f"HTTP {r.status_code}: {r.text[:120]}"
+            log_comms("SKYDIVE", f"groq:{model} {last_err}")
+            if r.status_code in (403, 404):
+                _cu_ban(model, 3600)
+            elif r.status_code == 429:
+                _cu_ban(model, 45)
+        except Exception as e:
+            last_err = f"{type(e).__name__}: {e}"
+            log_comms("SKYDIVE", f"groq:{model} error: {last_err}")
+    return [], "", last_err or "Groq vision could not respond."
+
+
 def _request_cu_step(
     prompt: str,
     b64_jpeg: str,
     gemini_key: str,
+    groq_key: str = "",
 ) -> tuple[list[dict[str, Any]], str, str]:
-    """Query Gemini Computer Use primary model or structured JSON fallback models.
+    """Query Gemini Computer Use / Flash models or Groq multimodal vision fallback.
 
     Returns `(actions, text_summary, error_msg)`.
     """
+    if not gemini_key:
+        if groq_key:
+            return _request_groq_cu_step(prompt, b64_jpeg, groq_key)
+        return [], "", "No Gemini or Groq vision key configured."
+
     headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
 
     # 1. Primary native computerUse model (skipped if quarantined after 404/403/429)
@@ -1166,7 +1268,13 @@ def _request_cu_step(
         except Exception as e:
             last_err = f"{type(e).__name__}: {e}"
             log_comms("SKYDIVE", f"{model} error: {last_err}")
-    return [], "", last_err or "Skydive could not reach Gemini."
+    if groq_key:
+        log_comms("SKYDIVE", f"Gemini CU unavailable ({last_err or 'failed'}); failing over to Groq vision.")
+        acts, summary, g_err = _request_groq_cu_step(prompt, b64_jpeg, groq_key)
+        if acts or summary or not g_err:
+            return acts, summary, g_err
+        last_err = f"{last_err}; groq: {g_err}" if last_err else g_err
+    return [], "", last_err or "Skydive could not reach Gemini or Groq."
 
 
 # ----------------------------------------------------------------------------
@@ -1226,19 +1334,27 @@ def execute_skydive_task(
     stop_event=None,
     status_cb=None,
 ) -> str:
-    """Run Skydive's continuous screen-capture + Win32 action loop for `goal`."""
+    """Run Freefall/Skydive's continuous screen-capture + Win32 action loop for `goal` (Groq or Gemini)."""
     clean_goal = (goal or "").strip()
     if not clean_goal:
-        return "Tell me what you want Skydive to do on screen, sir."
+        return "Tell me what you want Skydive to do on screen."
 
     gem_key = (key_gemini or "").strip() or get_gemini_key()
-    if not gem_key:
-        return "Skydive needs a Gemini API key in .env to run visual desktop control, sir."
+    groq_key = get_groq_key()
+    if not gem_key and not groq_key:
+        return "Skydive needs a Groq or Gemini key in .env to run visual desktop control."
 
     steps_limit = max(1, min(25, int(max_steps or 12)))
     _clear_esc_latch()
-    log_comms("SKYDIVE", f"START goal={clean_goal!r} max_steps={steps_limit}")
+    log_comms("SKYDIVE", f"START goal={clean_goal!r} max_steps={steps_limit} backend={'gemini' if gem_key else 'groq'}")
     _emit_status(status_cb, f"Skydive starting: {clean_goal[:48]}")
+
+    ff_mod = sys.modules.get("freefall_rt")
+    if ff_mod is None:
+        try:
+            import freefall_rt as ff_mod  # type: ignore
+        except Exception:
+            ff_mod = None
 
     history: list[str] = []
     recent_clicks: list[dict[str, Any]] = []
@@ -1247,20 +1363,26 @@ def execute_skydive_task(
     repeat_streak = 0
     last_step_sig = ""
     last_actions: list[dict[str, Any]] | None = None
+    last_action_end_t = 0.0
 
     try:
         for step in range(1, steps_limit + 1):
             if _is_aborted(stop_event):
                 log_comms("SKYDIVE", f"ABORTED before step {step}")
                 _emit_status(status_cb, "Skydive stopped")
-                return "Skydive stopped on your command, sir."
+                return "Skydive stopped on your command."
 
             _emit_status(status_cb, f"Step {step}/{steps_limit}: analyzing screen")
             try:
-                b64, shot_w, shot_h = tools.capture_screen_b64(max_width=1280)
+                if step > 1 and ff_mod is not None and hasattr(ff_mod, "get_fresh_screen_b64"):
+                    b64, shot_w, shot_h = ff_mod.get_fresh_screen_b64(
+                        max_age_s=0.35, max_width=1280, min_t=last_action_end_t or None
+                    )
+                else:
+                    b64, shot_w, shot_h = tools.capture_screen_b64(max_width=1280)
             except Exception as e:
                 log_comms("SKYDIVE", f"CAPTURE_ERR step={step}: {e}")
-                return "I couldn't capture the screen for Skydive right now, sir."
+                return "I couldn't capture the screen for Skydive right now."
 
             try:
                 ui_ctx = tools.summarize_ui_context(limit=25)
@@ -1292,7 +1414,7 @@ def execute_skydive_task(
                 prompt_parts.append("Recent steps:\n" + "\n".join(history[-6:]))
             prompt = "\n".join(prompt_parts)
 
-            actions, summary, err = _request_cu_step(prompt, b64, gem_key)
+            actions, summary, err = _request_cu_step(prompt, b64, gem_key, groq_key=groq_key)
             if _is_aborted(stop_event):
                 log_comms("SKYDIVE", f"ABORTED after model step {step}")
                 _emit_status(status_cb, "Skydive stopped")
@@ -1447,6 +1569,11 @@ def execute_skydive_task(
                                 _inject_click(px_pt[0], px_pt[1], vbounds, button="left", clicks=1)
                                 recent_clicks.append({"type": "click_at", "px": px_pt[0], "py": px_pt[1], "ts": time.time()})
                                 time.sleep(0.08)
+                        elif hasattr(tools, "ensure_active_editable_focus"):
+                            try:
+                                tools.ensure_active_editable_focus(timeout_s=0.6)
+                            except Exception:
+                                pass
                         if act.get("clear_before_typing"):
                             tools.press("ctrl", "a")
                             tools.press("delete")
@@ -1513,10 +1640,13 @@ def execute_skydive_task(
                 if _is_aborted(stop_event):
                     log_comms("SKYDIVE", f"ABORTED after action step {step}")
                     _emit_status(status_cb, "Skydive stopped")
-                    return "Skydive stopped on your command, sir."
+                    return "Skydive stopped on your command."
 
+                if ff_mod is not None and hasattr(ff_mod, "trigger_screen_burst"):
+                    ff_mod.trigger_screen_burst(1.2)
                 # Short settle delay for UI to repaint between steps
-                time.sleep(0.18)
+                time.sleep(0.14)
+                last_action_end_t = time.monotonic()
     finally:
         for btn in list(held_mouse_buttons):
             try:

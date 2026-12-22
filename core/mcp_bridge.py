@@ -280,9 +280,13 @@ class MCPServer:
 
     # Tool Handlers
     def _tool_execute_powershell(self, command: str) -> str:
-        low = (command or "").lower()
-        if any(bad in low for bad in DANGEROUS_COMMANDS) or _DANGEROUS_RE.search(command or ""):
-            return f"MCP Security Guard: Command '{command}' was blocked for safety reasons."
+        raw_cmd = command or ""
+        unescaped = raw_cmd.replace("`", "")
+        dequoted = unescaped.replace("'", "").replace('"', "")
+        for candidate in (raw_cmd, unescaped, dequoted):
+            low = candidate.lower()
+            if any(bad in low for bad in DANGEROUS_COMMANDS) or _DANGEROUS_RE.search(candidate):
+                return f"MCP Security Guard: Command '{command}' was blocked for safety reasons."
         try:
             res = subprocess.run(
                 [POWERSHELL_EXE, "-NoProfile", "-Command", command],
@@ -315,29 +319,32 @@ class MCPServer:
             import concurrent.futures
 
             act_low = (action or "").strip().lower()
+            clean_payload = (payload or "").strip()
+            is_ping = (clean_payload.lower() == "ping")
             is_antigravity_route = act_low in ("trigger_chat", "trigger_review", "trigger_antigravity")
             is_review = (act_low == "trigger_review")
 
             async def _send():
                 for port in (8766, 8765):
                     try:
-                        async with websockets.connect(f"ws://localhost:{port}", open_timeout=0.8) as ws:
+                        async with websockets.connect(f"ws://127.0.0.1:{port}", open_timeout=0.8) as ws:
                             if is_antigravity_route:
                                 await ws.send(json.dumps({
                                     "action": "trigger_antigravity",
                                     "payload": payload or "",
                                     "review": is_review,
                                 }))
-                                resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                                resp = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.6))
                                 if resp.get("status") == "success":
                                     return resp
                                 if resp.get("status") == "error" and "unknown action" in str(resp.get("error", "")).lower():
-                                    if payload and payload.strip().lower() != "ping":
+                                    clipboard_ok = False
+                                    if clean_payload and not is_ping:
                                         try:
                                             from tools import set_clipboard_text
-                                            set_clipboard_text(payload)
+                                            clipboard_ok = bool(set_clipboard_text(payload))
                                         except Exception:
-                                            pass
+                                            clipboard_ok = False
                                     if is_review:
                                         await ws.send(json.dumps({"action": "antigravity.addFileToChat", "args": []}))
                                         await asyncio.wait_for(ws.recv(), timeout=2.0)
@@ -348,6 +355,8 @@ class MCPServer:
                                         await asyncio.wait_for(ws.recv(), timeout=1.5)
                                     except Exception:
                                         pass
+                                    if isinstance(resp2, dict) and resp2.get("status") == "success":
+                                        resp2.setdefault("result", {"clipboardWritten": clipboard_ok, "focusedChat": True})
                                     return resp2
                                 return resp
                             await ws.send(json.dumps({"action": action, "payload": payload}))
@@ -363,14 +372,50 @@ class MCPServer:
                 loop = None
 
             if loop is not None:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                try:
                     result = pool.submit(lambda: asyncio.run(_send())).result(timeout=4.0)
+                finally:
+                    pool.shutdown(wait=False)
             else:
                 result = asyncio.run(_send())
 
             if result and result.get("status") == "success":
-                return f"VS Code Bridge: Successfully executed '{action}'."
-            return f"VS Code Bridge: Action '{action}' dispatched (Bridge idle)."
+                cmd = result.get("command") or action
+                res_obj = result.get("result")
+                if is_antigravity_route and clean_payload and not is_ping:
+                    try:
+                        from tools import set_clipboard_text, _focus_and_submit_antigravity_ide
+                        set_clipboard_text(clean_payload)
+                        if isinstance(res_obj, dict) and res_obj.get("clipboardWritten") and not res_obj.get("submittedInIde"):
+                            _focused, submitted, _detail = _focus_and_submit_antigravity_ide(clean_payload)
+                            if submitted:
+                                return f"VS Code Bridge: Successfully executed '{action}' ({cmd}) and submitted prompt."
+                    except Exception:
+                        pass
+                return f"VS Code Bridge: Successfully executed '{action}' ({cmd})."
+
+            if result and result.get("status") == "error":
+                err = result.get("error", "unknown error")
+                if is_antigravity_route and clean_payload and not is_ping:
+                    try:
+                        from tools import set_clipboard_text, _run_agy_cli
+                        set_clipboard_text(clean_payload)
+                        cli_msg = _run_agy_cli(clean_payload)
+                        return f"VS Code Bridge: IDE error ({err}); {cli_msg}"
+                    except Exception:
+                        pass
+                return f"VS Code Bridge error for '{action}': {err}"
+
+            if is_antigravity_route and clean_payload and not is_ping:
+                try:
+                    from tools import set_clipboard_text, _run_agy_cli
+                    set_clipboard_text(clean_payload)
+                    cli_msg = _run_agy_cli(clean_payload)
+                    return f"VS Code Bridge: IDE bridge offline; {cli_msg}"
+                except Exception:
+                    pass
+            return f"VS Code Bridge: Offline (ports 8766/8765 unreachable) for '{action}'."
         except Exception as e:
             return f"Bridge notice: {e}"
 

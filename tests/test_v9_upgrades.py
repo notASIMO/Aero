@@ -365,3 +365,334 @@ def test_main_smtc_voice_collapse_ghost_and_move_island(monkeypatch):
     # SMTC Playing status == 4, Paused == 5 (regression check in main.py)
     main_src = open(os.path.join(main.BASE_DIR, "main.py"), encoding="utf-8").read()
     assert "playing = (status_num == 4)" in main_src
+
+
+# ----------------------------------------------------------------------------
+# 6. v9.1 Live-Test Fix Regressions: Tab Reuse, Self-Heal, SMTC Colors, Mic/VAD/STT
+# ----------------------------------------------------------------------------
+def test_v91_browser_ctrl_l_and_search_tab_reuse(monkeypatch):
+    # navigate_verified_tab falls back safely to Ctrl+L when omnibox UIA control is absent
+    pressed, clipboard = [], []
+    fake_win = types.SimpleNamespace(NativeWindowHandle=4242, Name="YouTube - Brave")
+    monkeypatch.setattr(tools, "omnibox", lambda w: None)
+    monkeypatch.setattr(tools, "_window_matches_site", lambda w, h, hints: (True, "", "youtube"))
+    monkeypatch.setattr(tools, "focus_hwnd", lambda hw: True)
+    monkeypatch.setattr(tools, "user32", types.SimpleNamespace(GetForegroundWindow=lambda: 4242))
+    monkeypatch.setattr(tools, "set_clipboard_text", lambda txt: clipboard.append(txt) or True)
+    monkeypatch.setattr(tools, "press", lambda *k: pressed.append(k))
+    monkeypatch.setattr(tools.time, "sleep", lambda s: None)
+
+    assert tools.navigate_verified_tab(fake_win, "https://www.youtube.com/results?search_query=loki", site="youtube") is True
+    assert ("ctrl", "l") in pressed and ("ctrl", "v") in pressed and ("enter",) in pressed
+    assert clipboard[-1].endswith("search_query=loki")
+
+    # Refuses blind navigation when active tab is NOT on the target site
+    monkeypatch.setattr(tools, "_window_matches_site", lambda w, h, hints: (False, "", "github"))
+    assert tools.navigate_verified_tab(fake_win, "https://open.spotify.com/search/test", site="spotify") is False
+
+    # Spotify search_and_play reuses existing matching search tab WITHOUT calling prepare_site(navigate=True)
+    sp_win = types.SimpleNamespace(NativeWindowHandle=777, Name="Search for ishq sufiyaana | Spotify - Brave")
+    monkeypatch.setattr(tools, "locate_site_window", lambda s: sp_win)
+    monkeypatch.setattr(tools, "prepare_site", lambda *a, **k: pytest.fail("must reuse active matching search tab"))
+    monkeypatch.setattr(tools, "spotify_candidates", lambda w: [{"name": "Play Ishq Sufiyana (Male) by Vishal-Shekhar", "ctrl": object(), "offscreen": False}])
+    monkeypatch.setattr(tools, "uia_activate", lambda c: "Invoke")
+    monkeypatch.setattr(tools, "_page_title", lambda w: "Ishq Sufiyana (Male) \u2022 Vishal-Shekhar")
+    monkeypatch.setattr(tools, "press", lambda *k: None)
+    monkeypatch.setattr(tools, "focus_hwnd", lambda hw: True)
+    out = tools.execute_spotify_tool("search_and_play", song_query="ishq sufiyaana")
+    assert "Ishq Sufiyana" in out
+
+
+def test_v91_self_heal_error_filter_and_antigravity_routing(monkeypatch, tmp_path):
+    log_p = tmp_path / "comms.log"
+    log_p.write_text(
+        "[2026-12-20 05:57:43] [DEVANG]: test user query\n"
+        "[2026-12-20 05:57:43] [AERO_ERR]: Connection refused\n"
+        "[2026-12-20 23:04:26] [STT_ERR]: whisper-large-v3-turbo: Read timed out.\n"
+        "[2026-12-20 23:07:10] [TAB_TRACE]: NAVIGATE_TAB | url=https://open.spotify.com ok=False reason=no_omnibox\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(tools, "COMMS_LOG_FILE", str(log_p))
+    errs = tools._read_recent_aero_errors(max_lines=10)
+    joined = "\n".join(errs)
+    assert "Connection refused" not in joined
+    assert "[STT_ERR]" in joined and "ok=False" in joined
+
+    # execute_antigravity_tool submits in IDE when bridge confirms clipboard & chat focus
+    monkeypatch.setattr(tools, "_find_vscode_ide_windows", lambda: [{"hwnd": 999, "title": "Aero - Antigravity"}])
+    monkeypatch.setattr(tools, "focus_hwnd", lambda hw: True)
+    monkeypatch.setattr(tools, "set_clipboard_text", lambda t: True)
+    monkeypatch.setattr(
+        tools, "_send_vscode_ws",
+        lambda p, timeout=1.6: {"status": "success", "result": {"clipboardWritten": True, "focusedChat": True, "submittedInIde": False}},
+    )
+    monkeypatch.setattr(tools, "_focus_and_submit_antigravity_ide", lambda prompt, vs_wins=None: (True, True, "submitted"))
+    res = tools.execute_antigravity_tool("add shortcut for aero", self_heal=False)
+    assert "Submitted" in res
+    assert "modify, upgrade, fix" in brain.SYSTEM_PROMPT.lower()
+
+
+def test_v91_smtc_palette_preference_mic_agc_and_hallucinations(monkeypatch):
+    # 1. Album art palette extraction & warm fallback
+    import io
+    from PIL import Image
+    img = Image.new("RGB", (32, 32), (218, 56, 72))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    data_uri, c1, c2 = main._extract_art_and_palette(buf.getvalue(), "Mera Yaar", "Javed Bashir")
+    assert data_uri.startswith("data:image/jpeg;base64,")
+    assert c1.startswith("#") and len(c1) == 7 and c2.startswith("#") and len(c2) == 7
+    empty_uri, fc1, fc2 = main._extract_art_and_palette(b"", "Test Song", "Artist")
+    assert empty_uri == "" and fc1.startswith("#") and fc2.startswith("#")
+
+    # 2. SMTC prefers PLAYING (4) over PAUSED (5)
+    async def _pick():
+        def mk_sess(app, status, title):
+            props = types.SimpleNamespace(title=title, artist="Artist", album_title="Album", thumbnail=None)
+            return types.SimpleNamespace(
+                source_app_user_model_id=app,
+                get_playback_info=lambda: types.SimpleNamespace(playback_status=status),
+                try_get_media_properties_async=lambda p=props: asyncio.sleep(0, result=p),
+            )
+        s_paused = mk_sess("Spotify.exe", 5, "Paused Track")
+        s_playing = mk_sess("Brave", 4, "Live Track")
+        mgr = types.SimpleNamespace(get_current_session=lambda: s_paused, get_sessions=lambda: [s_paused, s_playing])
+        return await main._pick_best_smtc_session(mgr)
+
+    picked = asyncio.run(_pick())
+    assert picked is not None and picked[3] == 4 and picked[2].title == "Live Track"
+
+    # 3. Mic device selector avoids Bluetooth Hands-Free SCO when Intel Array is available
+    monkeypatch.setattr(main, "list_input_devices", lambda pa=None: [
+        {"index": 1, "name": "Headset (Poly VFree 60 Series)", "host_api": "MME", "channels": 1, "rate": 44100.0, "is_default": True, "supported_16k": True, "score": -49},
+        {"index": 9, "name": "Microphone Array (Intel Smart Sound Technology)", "host_api": "Windows DirectSound", "channels": 4, "rate": 44100.0, "is_default": False, "supported_16k": True, "score": 147},
+    ])
+    idx, info = main._select_input_device(pa=object())
+    assert idx == 9 and "Intel" in info["name"]
+
+    # 4. _condition_pcm rejects quiet murmurs and boosts soft speech
+    import array, math
+    def _tone(amp, n=2400):
+        return array.array("h", [int(amp * math.sin(i * 0.35)) for i in range(n)]).tobytes()
+    assert main._condition_pcm(_tone(110)) is None
+    boosted = main._condition_pcm(_tone(1000))
+    assert boosted is not None
+    arr = array.array("h")
+    arr.frombytes(boosted)
+    assert max(abs(x) for x in arr) >= 7500
+
+    # 5. Icelandic/non-ASCII and soft hallucinations dropped; accented Latin words & real speech kept
+    assert main.is_hallucination("Er \u00fea\u00f0 var f\u00e6dd?") is True
+    assert main.is_hallucination("Play Beyonc\u00e9 Halo") is False
+    assert main.is_hallucination("Amen.", [{"no_speech_prob": 0.45, "avg_logprob": -0.4}]) is True
+    assert main.is_hallucination("Good morning", [{"no_speech_prob": 0.05, "avg_logprob": -0.18}]) is False
+
+
+# ----------------------------------------------------------------------------
+# 7. v9.2 Upgrades: Miss Minutes, Humanized Speech, Freefall RT & Galaxy UI
+# ----------------------------------------------------------------------------
+def test_v92_miss_minutes_voice_and_humanizer(monkeypatch):
+    # Default persona & aliases normalize to miss_minutes
+    assert voice_engine.DEFAULT_PERSONA == "miss_minutes"
+    assert voice_engine._normalize_persona("Miss Minutes") == "miss_minutes"
+    assert voice_engine._normalize_persona("loki") == "miss_minutes"
+    assert voice_engine.set_persona("miss_minutes") == "miss_minutes"
+
+    # MissMinutesDspProcessor shape & normalization bounds
+    mm_dsp = voice_engine.MissMinutesDspProcessor(22050)
+    dry = np.sin(np.linspace(0, 20, 2205, dtype=np.float32)) * 0.4
+    wet = mm_dsp.process(dry)
+    assert len(wet) == int(round(len(dry) / mm_dsp.pitch_factor)) and np.max(np.abs(wet)) <= 1.0
+
+    # Human spoken normalizer removes raw paths, URLs, hotkeys, and snake_case noise
+    spoken = voice_engine.humanize_for_speech(
+        r"Opened https://chatgpt.com/c/12345 and C:\Users\devan\Desktop\Aero\main.py -> Press Ctrl+Alt+T (v9.2, 42ms, 88%)"
+    )
+    assert "https://" not in spoken and "12345" not in spoken and "\\" not in spoken
+    assert "chatgpt dot com" in spoken
+    assert "main dot py" in spoken
+    assert "Control Alt T" in spoken
+    assert "version 9 point 2" in spoken
+    assert "42 milliseconds" in spoken and "88 percent" in spoken
+
+
+def test_v92_freefall_rt_ring_early_stt_and_streaming(monkeypatch):
+    import freefall_rt
+    from PIL import Image
+
+    # 1. ChangeGate + FrameRing change detection & non-blocking wait
+    gate = freefall_rt.ChangeGate(threshold=1.5, heartbeat_s=5.0)
+    img1 = Image.new("RGB", (128, 72), (10, 20, 40))
+    img2 = Image.new("RGB", (128, 72), (10, 21, 40))  # sub-threshold jitter
+    img3 = Image.new("RGB", (128, 72), (240, 120, 40))
+    keep1, chg1, _ = gate.check(img1, 1.0)
+    keep2, chg2, _ = gate.check(img2, 1.5)
+    keep3, chg3, _ = gate.check(img3, 2.0)
+    assert keep1 and chg1
+    assert not keep2 and not chg2
+    assert keep3 and chg3
+
+    ring = freefall_rt.FrameRing(maxlen=4)
+    f = freefall_rt.LiveFrame(b"jpg", "ZmFrZQ==", 128, 72, 1920, 1080, time.monotonic(), 0, True)
+    pushed = ring.push(f)
+    assert pushed.seq == 1 and ring.newest().b64 == "ZmFrZQ=="
+
+    # 2. EarlyTranscriber starts speculative STT on pause, discards if user keeps talking, keeps when silent
+    calls = []
+    early = freefall_rt.EarlyTranscriber(lambda pcm, rate: calls.append(len(pcm)) or "open gpt", rate=16000, pause_ms=120)
+    voice_f = b"\x20\x10" * 480  # 30ms voiced frame
+    quiet_f = b"\x00\x00" * 480  # 30ms silence frame
+    buf = bytearray()
+    for _ in range(18):  # 540ms speech
+        buf.extend(voice_f)
+        early.feed(voice_f, True, lambda b=buf: bytes(b))
+    for _ in range(5):   # 150ms pause >= 120ms triggers early STT
+        buf.extend(quiet_f)
+        early.feed(quiet_f, False, lambda b=buf: bytes(b))
+    assert early.started_count == 1
+    assert early.take(wait_s=1.0) == "open gpt"
+    assert early.used_count == 1 and calls
+
+    # Resume speaking invalidates prior early transcript cleanly
+    early.reset()
+    buf2 = bytearray()
+    for _ in range(18):
+        buf2.extend(voice_f)
+        early.feed(voice_f, True, lambda b=buf2: bytes(b))
+    for _ in range(5):
+        buf2.extend(quiet_f)
+        early.feed(quiet_f, False, lambda b=buf2: bytes(b))
+    buf2.extend(voice_f)
+    early.feed(voice_f, True, lambda b=buf2: bytes(b))
+    assert early.take(wait_s=0.2) is None and early.discarded_count >= 1
+
+    # 3. StreamingSpeechPipeliner emits clauses cleanly as tokens stream in
+    emitted = []
+    pipe = freefall_rt.StreamingSpeechPipeliner(emitted.append)
+    for tok in ["Hey there! ", "I opened that up", " right now."]:
+        pipe.feed(tok)
+    pipe.flush()
+    assert len(emitted) == 2 and "Hey there!" in emitted[0]
+
+
+def test_v92_groq_skydive_fallback_and_audit_fixes(monkeypatch):
+    # 1. Skydive works with GROQ_API_KEY alone (no Gemini key required!)
+    monkeypatch.setattr(computer_use, "get_gemini_key", lambda: "")
+    monkeypatch.setattr(computer_use, "get_groq_key", lambda: "gsk_" + "x" * 30)
+    monkeypatch.setattr(tools, "capture_screen_b64", lambda max_width=1280: ("ZmFrZQ==", 1280, 720))
+    monkeypatch.setattr(tools, "summarize_ui_context", lambda limit=25: "Active window: Browser")
+    monkeypatch.setattr(tools, "collect_ui_elements", lambda max_items=60: ({"hwnd": 1}, []))
+    monkeypatch.setattr(tools, "list_top_windows", lambda: [])
+    monkeypatch.setattr(computer_use, "get_aero_exclusion_rects", lambda: [])
+    monkeypatch.setattr(brain, "_pick_vision_models", lambda key: ["meta-llama/llama-4-scout-17b-16e-instruct"])
+    seen_cu_urls = []
+    monkeypatch.setattr(
+        computer_use.requests,
+        "post",
+        lambda url, **kw: seen_cu_urls.append(url) or _Resp(200, {"choices": [{"message": {"content": '{"actions":[{"type":"done","summary":"All done via Groq vision."}]}'}}]}),
+    )
+    out = computer_use.execute_skydive_task("type hello", max_steps=1)
+    assert "All done via Groq vision" in out
+    assert seen_cu_urls and "api.groq.com" in seen_cu_urls[0]
+
+    # 2. Reviewer audit fixes: multi-state listening+media pill width, _is_safe_antigravity_focus fail-closed, Galaxy UI selectors
+    k = main.get_dpi_scale()
+    _, _, w_lm, h_lm, _ = main._target_rect(expand=False, hover=False, has_media=True, listening=True, has_toast=False)
+    assert w_lm >= int(380 * k) and h_lm == int(38 * k)
+
+    # _is_safe_antigravity_focus rejects unknown/Explorer TreeItem focus
+    fake_tree = types.SimpleNamespace(ControlTypeName="TreeItemControl", ClassName="", AutomationId="", Name="main.py")
+    monkeypatch.setattr(tools, "HAS_UIA", True)
+    monkeypatch.setattr(tools, "auto", types.SimpleNamespace(GetFocusedControl=lambda: fake_tree))
+    assert tools._is_safe_antigravity_focus() is False
+
+    ui_src = open(os.path.join(main.BASE_DIR, "ui.html"), encoding="utf-8").read()
+    for tok in ('data-persona="miss_minutes"', 'toggleMicMenu', 'id="mic-menu"', "// GALAXY CORE"):
+        assert tok in ui_src
+
+
+def test_v92_final_audit_regressions(monkeypatch):
+    import threading
+    import time
+    import freefall_rt
+
+    # 1. humanize_for_speech: underscores, hotkeys, spaced Windows paths, URL punctuation, schemeless URLs, idempotency
+    h1 = voice_engine.humanize_for_speech("Check https://openai.com/docs. Run foo_bar_baz with Alt+F4 or Esc.")
+    assert "openai dot com." in h1
+    assert "foo bar baz" in h1
+    assert "Alt F4 or Esc" in h1
+    h2 = voice_engine.humanize_for_speech(r"Opened C:\Program Files (x86)\Aero\my_app.exe. Visit github.com/notASIMO/Aero.")
+    assert "my app dot exe." in h2
+    assert "github dot com." in h2
+    assert voice_engine.humanize_for_speech(h1) == h1
+
+    # 2. EarlyTranscriber non-blocking take(wait_s=0.0) & StreamingSpeechPipeliner decimals / commas
+    gate = threading.Event()
+    def _slow_stt(pcm, rate):
+        gate.wait(0.25)
+        return "ready now"
+    et = freefall_rt.EarlyTranscriber(_slow_stt, rate=16000, pause_ms=60)
+    et._start_worker(b"\x01\x00" * 16000)
+    t0 = time.monotonic()
+    assert et.take(wait_s=0.0) is None
+    assert (time.monotonic() - t0) < 0.08
+    gate.set()
+    assert et.take(wait_s=0.8) == "ready now"
+
+    chunks = []
+    p = freefall_rt.StreamingSpeechPipeliner(chunks.append, min_chars=18)
+    for tok in ["Hi, ", "Aero 9.2 is live now, ", "and ready to help you."]:
+        p.feed(tok)
+    p.flush()
+    assert chunks == ["Hi, Aero 9.2 is live now,", "and ready to help you."]
+
+    # 3. Bare 'island' does not hijack 'play island in the sun'
+    routed = []
+    monkeypatch.setattr(main, "process_directive", lambda h, *a, **k: routed.append(h) or "Playing it.")
+    monkeypatch.setattr(main, "speak_sync", lambda *a, **k: None)
+    main.execute_turn("play island in the sun", source="voice")
+    assert routed == ["play island in the sun"]
+
+    # 4. _is_safe_antigravity_focus fails closed when UIA unavailable
+    monkeypatch.setattr(tools, "HAS_UIA", False)
+    assert tools._is_safe_antigravity_focus() is False
+
+    # 5. Gemini 429 in _request_cu_step fails over to Groq vision
+    monkeypatch.setattr(brain, "_pick_vision_models", lambda k: ["meta-llama/llama-4-scout-17b-16e-instruct"])
+    seen = []
+    def _fake_post(url, **kw):
+        seen.append(url)
+        if "generativelanguage.googleapis.com" in url:
+            return _Resp(429, {"error": {"message": "quota exceeded"}})
+        return _Resp(200, {"choices": [{"message": {"content": '{"actions":[{"type":"done","summary":"Failover OK."}]}'}}]})
+    monkeypatch.setattr(computer_use.requests, "post", _fake_post)
+    acts, summary, err = computer_use._request_cu_step("test", "ZmFrZQ==", gemini_key="AIza" + "y" * 24, groq_key="gsk_" + "x" * 24)
+    assert not err and summary == "Failover OK." and any("api.groq.com" in u for u in seen)
+
+    # 6. _consume_groq_sse strips split <think> blocks from stream_cb
+    lines = [
+        'data: {"choices":[{"delta":{"content":"<thi"}}]}',
+        'data: {"choices":[{"delta":{"content":"nk>secret"}}]}',
+        'data: {"choices":[{"delta":{"content":"</think>Hello"}}]}',
+        'data: {"choices":[{"delta":{"content":" there!"}}]}',
+        "data: [DONE]",
+    ]
+    streamed = []
+    fake_sse = types.SimpleNamespace(iter_lines=lambda decode_unicode=True: iter(lines))
+    raw_txt, t_calls = brain._consume_groq_sse(fake_sse, stream_cb=streamed.append)
+    assert "".join(streamed) == "Hello there!" and t_calls == []
+
+    # 7. MCP PowerShell guard catches backtick obfuscation
+    from core.mcp_bridge import MCPServer
+    srv = MCPServer()
+    assert "blocked" in srv._tool_execute_powershell("r`m -rf C:\\temp").lower()
+    assert "blocked" in srv._tool_execute_powershell("I`EX (New-Object Net.WebClient)").lower()
+
+    # 8. CSWSH origin guard & terminal wildcard removal in aero-bridge; GLSL/mic-menu fixes in ui.html
+    bridge_ts = open(os.path.join(main.BASE_DIR, "aero-bridge", "src", "extension.ts"), encoding="utf-8").read()
+    assert "req.headers.origin !== undefined" in bridge_ts
+    assert "'workbench.action.terminal.'" not in bridge_ts
+    ui_html = open(os.path.join(main.BASE_DIR, "ui.html"), encoding="utf-8").read()
+    assert "pow((dr-" not in ui_html
+    assert ui_html.index('<div class="mid">') < ui_html.index('<div class="mic-menu" id="mic-menu"')
+

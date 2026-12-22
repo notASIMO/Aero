@@ -38,7 +38,7 @@ exports.deactivate = deactivate;
 const vscode = __importStar(require("vscode"));
 const ws_1 = require("ws");
 let wss = null;
-let currentPort = 8765;
+let currentPort = 8766;
 let connectedClientsCount = 0;
 let statusBarItem;
 let outputChannel;
@@ -54,7 +54,7 @@ function activate(context) {
     // Register commands
     context.subscriptions.push(vscode.commands.registerCommand('aero-bridge.startServer', async () => {
         const config = vscode.workspace.getConfiguration('aeroBridge');
-        const port = config.get('port', 8765);
+        const port = config.get('port', 8766);
         await startServer(port);
     }), vscode.commands.registerCommand('aero-bridge.stopServer', async () => {
         await stopServer();
@@ -62,7 +62,7 @@ function activate(context) {
     }), vscode.commands.registerCommand('aero-bridge.restartServer', async () => {
         await stopServer();
         const config = vscode.workspace.getConfiguration('aeroBridge');
-        const port = config.get('port', 8765);
+        const port = config.get('port', 8766);
         await startServer(port);
         vscode.window.showInformationMessage(`Aero Bridge: WebSocket server restarted on port ${port}.`);
     }), vscode.commands.registerCommand('aero-bridge.status', () => {
@@ -71,14 +71,14 @@ function activate(context) {
     // Auto-start server if enabled
     const config = vscode.workspace.getConfiguration('aeroBridge');
     const autoStart = config.get('autoStart', true);
-    currentPort = config.get('port', 8765);
+    currentPort = config.get('port', 8766);
     if (autoStart) {
         startServer(currentPort);
     }
     // Listen for config changes
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(async (e) => {
         if (e.affectsConfiguration('aeroBridge.port')) {
-            const newPort = vscode.workspace.getConfiguration('aeroBridge').get('port', 8765);
+            const newPort = vscode.workspace.getConfiguration('aeroBridge').get('port', 8766);
             if (newPort !== currentPort && wss) {
                 log(`Port configuration changed to ${newPort}. Restarting server...`);
                 await stopServer();
@@ -88,7 +88,9 @@ function activate(context) {
     }));
     // Register disposal cleanup
     context.subscriptions.push({
-        dispose: () => stopServer()
+        dispose: () => {
+            stopServer();
+        }
     });
     log('Aero Bridge extension activated successfully.');
 }
@@ -98,24 +100,35 @@ function deactivate() {
 /**
  * Starts the WebSocket server on the specified port.
  */
-function startServer(port) {
-    return new Promise(async (resolve) => {
-        if (wss) {
-            log('Server already running. Stopping previous instance...');
-            await stopServer();
-        }
+async function startServer(port) {
+    if (wss) {
+        log('Server already running. Stopping previous instance...');
+        await stopServer();
+    }
+    return new Promise((resolve) => {
         currentPort = port;
         updateStatusBar('starting');
-        log(`Starting WebSocket server on ws://127.0.0.1:${port}...`);
+        log(`Starting WebSocket server on ws://localhost:${port}...`);
         try {
             wss = new ws_1.WebSocketServer({ host: '127.0.0.1', port });
             wss.on('listening', () => {
-                log(`⚡ Aero Bridge listening on ws://127.0.0.1:${port}`);
+                log(`⚡ Aero Bridge listening on ws://localhost:${port}`);
                 updateStatusBar('running');
                 statusBarItem.show();
                 resolve();
             });
             wss.on('connection', (ws, req) => {
+                // CSWSH protection: reject any browser-originated WebSocket connection carrying an Origin header.
+                if (req.headers.origin !== undefined) {
+                    log(`Blocked WebSocket connection with Origin='${String(req.headers.origin)}' (CSWSH protection).`);
+                    try {
+                        ws.close(1008, 'Forbidden Origin');
+                    }
+                    catch {
+                        ws.terminate();
+                    }
+                    return;
+                }
                 connectedClientsCount++;
                 const clientIp = req.socket.remoteAddress || 'unknown';
                 log(`Client connected from ${clientIp}. Total clients: ${connectedClientsCount}`);
@@ -142,8 +155,8 @@ function startServer(port) {
                         }
                         else if (selection === 'Change Port') {
                             const input = await vscode.window.showInputBox({
-                                prompt: 'Enter new port for Aero Bridge WebSocket server',
-                                value: String(port)
+                                prompt: 'Enter new port for Aero Bridge WebSocket server (recommended: 8766)',
+                                value: port === 8765 ? '8766' : String(port)
                             });
                             if (input && !isNaN(Number(input))) {
                                 const newPort = Number(input);
@@ -168,47 +181,46 @@ function startServer(port) {
     });
 }
 /**
- * Stops the WebSocket server and disconnects clients.
+ * Stops the WebSocket server and disconnects clients cleanly.
  */
 function stopServer() {
     return new Promise((resolve) => {
-        if (!wss) {
-            resolve();
-            return;
-        }
         const serverToClose = wss;
         wss = null;
         connectedClientsCount = 0;
-        let finished = false;
-        const done = () => {
-            if (!finished) {
-                finished = true;
-                updateStatusBar('stopped');
-                resolve();
-            }
-        };
-        const safetyTimer = setTimeout(done, 500);
+        updateStatusBar('stopped');
+        if (!serverToClose) {
+            resolve();
+            return;
+        }
         try {
             for (const client of serverToClose.clients) {
-                if (client.readyState === ws_1.WebSocket.OPEN || client.readyState === ws_1.WebSocket.CONNECTING) {
-                    try {
+                try {
+                    if (client.readyState === ws_1.WebSocket.OPEN || client.readyState === ws_1.WebSocket.CONNECTING) {
                         client.close(1000, 'Server stopping');
-                        client.terminate();
-                    }
-                    catch (_e) {
                     }
                 }
+                catch {
+                    // ignore per-client close failures
+                }
             }
+            let settled = false;
+            const finish = () => {
+                if (!settled) {
+                    settled = true;
+                    resolve();
+                }
+            };
+            const timer = setTimeout(finish, 800);
             serverToClose.close(() => {
-                clearTimeout(safetyTimer);
+                clearTimeout(timer);
                 log('WebSocket server stopped.');
-                done();
+                finish();
             });
         }
         catch (err) {
-            clearTimeout(safetyTimer);
             log(`Error while closing server: ${err?.message || err}`);
-            done();
+            resolve();
         }
     });
 }
@@ -237,15 +249,6 @@ async function handleIncomingMessage(ws, rawMessage) {
             timestamp: Date.now()
         };
         sendJson(ws, errorResponse);
-        return;
-    }
-    if (parsed.args !== undefined && !Array.isArray(parsed.args)) {
-        sendJson(ws, {
-            status: 'error',
-            action: parsed.action,
-            error: "Optional 'args' property must be an array.",
-            timestamp: Date.now()
-        });
         return;
     }
     const { action, payload, args } = parsed;
@@ -278,6 +281,7 @@ async function handleIncomingMessage(ws, rawMessage) {
         sendJson(ws, errorResponse);
     }
 }
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function extractPromptText(payload) {
     if (typeof payload === 'string') {
         return payload.trim();
@@ -290,21 +294,26 @@ function extractPromptText(payload) {
 }
 async function runAntigravityAction(availableCommands, payload, options = {}) {
     const promptText = extractPromptText(payload);
+    const isPing = promptText.toLowerCase() === 'ping';
     const wantsReview = Boolean(options.review || (payload && typeof payload === 'object' && payload.review));
     const wantsNewConv = Boolean(options.newConversation || (payload && typeof payload === 'object' && payload.newConversation));
     const executed = [];
     let clipboardWritten = false;
-    if (promptText) {
+    let focusedChat = false;
+    let submittedInIde = false;
+    if (promptText && !isPing) {
         await vscode.env.clipboard.writeText(promptText);
         clipboardWritten = true;
     }
     if (wantsNewConv && availableCommands.has('antigravity.startNewConversation')) {
         await vscode.commands.executeCommand('antigravity.startNewConversation');
         executed.push('antigravity.startNewConversation');
+        await sleep(150);
     }
     if (availableCommands.has('antigravity.panel.focus')) {
         await vscode.commands.executeCommand('antigravity.panel.focus');
         executed.push('antigravity.panel.focus');
+        await sleep(100);
     }
     if (wantsReview) {
         const editor = vscode.window.activeTextEditor;
@@ -320,14 +329,29 @@ async function runAntigravityAction(availableCommands, payload, options = {}) {
     if (availableCommands.has('antigravity.toggleChatFocus')) {
         await vscode.commands.executeCommand('antigravity.toggleChatFocus', 'focus');
         executed.push('antigravity.toggleChatFocus');
+        focusedChat = true;
+        await sleep(120);
+    }
+    else if (executed.includes('antigravity.panel.focus')) {
+        focusedChat = true;
+    }
+    if (promptText && !isPing && options.submit !== false && availableCommands.has('antigravity.sendTextToChat')) {
+        try {
+            await vscode.commands.executeCommand('antigravity.sendTextToChat', promptText);
+            executed.push('antigravity.sendTextToChat');
+            submittedInIde = true;
+        }
+        catch (_e) {
+        }
     }
     if (executed.length > 0) {
         const primaryCommand = executed[0];
-        log(`Antigravity routed via: ${executed.join(' -> ')}`);
+        const readyForPaste = Boolean(promptText && !isPing && focusedChat && !submittedInIde);
+        log(`Antigravity routed via: ${executed.join(' -> ')} (clipboard=${clipboardWritten}, focusedChat=${focusedChat}, submitted=${submittedInIde})`);
         return {
             commandId: primaryCommand,
             message: `Routed to Antigravity (${executed.join(', ')})`,
-            result: { executed, clipboardWritten }
+            result: { executed, clipboardWritten, focusedChat, submittedInIde, readyForPaste }
         };
     }
     const editor = vscode.window.activeTextEditor;
@@ -338,11 +362,17 @@ async function runAntigravityAction(availableCommands, payload, options = {}) {
 const SAFE_COMMAND_PREFIXES = [
     'antigravity.',
     'workbench.action.files.save',
-    'workbench.action.terminal.',
     'editor.action.'
 ];
+const SAFE_EXACT_COMMANDS = new Set([
+    'workbench.action.terminal.toggleTerminal',
+    'workbench.action.terminal.focus'
+]);
 function isAllowedDirectCommand(commandId, customMap) {
     if (Object.values(customMap || {}).includes(commandId)) {
+        return true;
+    }
+    if (SAFE_EXACT_COMMANDS.has(commandId)) {
         return true;
     }
     return SAFE_COMMAND_PREFIXES.some(prefix => commandId.startsWith(prefix));
@@ -365,13 +395,14 @@ async function executeAction(action, payload, args, rawMsg = {}) {
             result: res
         };
     }
-    // 2. Built-in action resolvers
+    // 2. Built-in action resolvers (strictly Antigravity — never Copilot)
     const availableCommands = new Set(await vscode.commands.getCommands(true));
     switch (action) {
         case 'trigger_antigravity': {
             return await runAntigravityAction(availableCommands, payload, {
-                review: Boolean((rawMsg && rawMsg.review) || (payload && typeof payload === 'object' && payload.review)),
-                newConversation: Boolean((rawMsg && rawMsg.newConversation) || (payload && typeof payload === 'object' && payload.newConversation))
+                review: Boolean(rawMsg.review || (payload && typeof payload === 'object' && payload.review)),
+                newConversation: Boolean(rawMsg.newConversation || (payload && typeof payload === 'object' && payload.newConversation)),
+                submit: rawMsg.submit !== false
             });
         }
         case 'trigger_review': {
@@ -454,7 +485,7 @@ function updateStatusBar(status, errorDetail) {
     switch (status) {
         case 'running':
             statusBarItem.text = `$(radio-tower) Aero: ${currentPort}`;
-            statusBarItem.tooltip = `Aero Bridge: Active on ws://localhost:${currentPort}\nConnected clients: ${connectedClientsCount}\nClick to view options`;
+            statusBarItem.tooltip = `Aero Bridge: Active on ws://127.0.0.1:${currentPort}\nConnected clients: ${connectedClientsCount}\nClick to view options`;
             statusBarItem.backgroundColor = undefined;
             statusBarItem.show();
             break;
@@ -485,7 +516,7 @@ async function showStatusQuickPick() {
         {
             label: isRunning ? '$(stop) Stop Server' : '$(play) Start Server',
             description: isRunning ? `Stop server on port ${currentPort}` : `Start server on port ${currentPort}`,
-            detail: isRunning ? 'Stops listening for Aero voice commands' : 'Starts listening on ws://localhost:' + currentPort
+            detail: isRunning ? 'Stops listening for Aero voice commands' : 'Starts listening on ws://127.0.0.1:' + currentPort
         },
         {
             label: '$(sync) Restart Server',
@@ -504,7 +535,7 @@ async function showStatusQuickPick() {
         }
     ];
     const selected = await vscode.window.showQuickPick(items, {
-        placeHolder: `Aero Bridge Status: ${isRunning ? `Active (ws://localhost:${currentPort}, ${connectedClientsCount} clients)` : 'Stopped'}`
+        placeHolder: `Aero Bridge Status: ${isRunning ? `Active (ws://127.0.0.1:${currentPort}, ${connectedClientsCount} clients)` : 'Stopped'}`
     });
     if (!selected) {
         return;
@@ -513,10 +544,10 @@ async function showStatusQuickPick() {
         await startServer(currentPort);
     }
     else if (selected.label.includes('Stop Server')) {
-        await stopServer();
+        stopServer();
     }
     else if (selected.label.includes('Restart Server')) {
-        await stopServer();
+        stopServer();
         await startServer(currentPort);
     }
     else if (selected.label.includes('Show Output Logs')) {
@@ -530,7 +561,7 @@ async function showStatusQuickPick() {
         if (input && !isNaN(Number(input))) {
             const newPort = Number(input);
             await vscode.workspace.getConfiguration('aeroBridge').update('port', newPort, vscode.ConfigurationTarget.Global);
-            await stopServer();
+            stopServer();
             await startServer(newPort);
         }
     }

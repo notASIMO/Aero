@@ -23,6 +23,7 @@ import shutil
 import base64
 import ctypes
 import difflib
+import tempfile
 import contextlib
 import threading
 import subprocess
@@ -538,6 +539,93 @@ def _hwnd_rect(hwnd: int) -> list[int] | None:
     return None
 
 
+_K32_PROC = None
+if IS_WIN:
+    try:
+        _K32_PROC = ctypes.WinDLL("kernel32", use_last_error=True)
+        _K32_PROC.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        _K32_PROC.OpenProcess.restype = wintypes.HANDLE
+        _K32_PROC.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+        ]
+        _K32_PROC.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        _K32_PROC.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        _K32_PROC.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        _K32_PROC.CloseHandle.argtypes = [wintypes.HANDLE]
+        _K32_PROC.CloseHandle.restype = wintypes.BOOL
+    except Exception:
+        _K32_PROC = None
+
+
+def _pid_name(pid: int) -> str:
+    """Fast Win32 lookup for process basename (never blocks like psutil.process_iter)."""
+    if not IS_WIN or not pid:
+        return ""
+    try:
+        k32 = _K32_PROC
+        if k32 is not None:
+            h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(520)
+                    sz = wintypes.DWORD(520)
+                    if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                        return os.path.basename(buf.value).lower()
+                finally:
+                    k32.CloseHandle(h)
+    except Exception:
+        pass
+    try:
+        import psutil
+        return psutil.Process(pid).name().lower()
+    except Exception:
+        return ""
+
+
+class _PROCESSENTRY32W(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("cntUsage", wintypes.DWORD),
+        ("th32ProcessID", wintypes.DWORD),
+        ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+        ("th32ModuleID", wintypes.DWORD),
+        ("cntThreads", wintypes.DWORD),
+        ("th32ParentProcessID", wintypes.DWORD),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", wintypes.DWORD),
+        ("szExeFile", wintypes.WCHAR * 260),
+    ]
+
+
+def _has_running_process(needle: str) -> bool:
+    """Fast Win32 snapshot check for a running process matching needle (exact exe name/stem)."""
+    if not IS_WIN or not needle:
+        return False
+    target = needle.strip().lower()
+    target_exe = target if target.endswith(".exe") else f"{target}.exe"
+    try:
+        k32 = _K32_PROC
+        if k32 is None:
+            return False
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                exe = (entry.szExeFile or "").strip().lower()
+                if exe == target or exe == target_exe:
+                    return True
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return False
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:
+        return False
+
+
 def brave_windows() -> list:
     """UIA controls for real Brave browser windows."""
     wins = []
@@ -545,13 +633,10 @@ def brave_windows() -> list:
     if not HAS_UIA:
         _tab_trace("BRAVE_WINDOWS", "UIA unavailable")
         return wins
-    has_brave_proc = False
-    try:
-        import psutil
-        has_brave_proc = any("brave" in (p.info.get("name") or "").lower() for p in psutil.process_iter(["name"]))
-    except Exception:
-        has_brave_proc = False
 
+    candidates = []
+    has_brave_win = False
+    has_chrome_win = False
     for w in list_top_windows():
         if w["cls"] != "Chrome_WidgetWin_1":
             continue
@@ -561,39 +646,46 @@ def brave_windows() -> list:
         tlow = title.lower()
         if tlow.startswith("devtools"):
             continue
-        rect = _hwnd_rect(w["hwnd"])
-        if not rect or (rect[2] - rect[0]) < 120 or (rect[3] - rect[1]) < 80:
+        iconic = bool(IS_WIN and user32.IsIconic(w["hwnd"]))
+        if not iconic:
+            rect = _hwnd_rect(w["hwnd"])
+            if not rect or (rect[2] - rect[0]) < 120 or (rect[3] - rect[1]) < 80:
+                continue
+        pname = _pid_name(w["pid"])
+        if pname in ("brave.exe", "brave"):
+            has_brave_win = True
+            candidates.append((w, title, pname, iconic))
+        elif "chrome" in pname:
+            has_chrome_win = True
+            candidates.append((w, title, pname, iconic))
+        elif not pname and (tlow == "brave" or tlow.endswith("- brave")):
+            candidates.append((w, title, pname, iconic))
+
+    skip_chrome = False
+    if has_chrome_win:
+        skip_chrome = has_brave_win or _has_running_process("brave")
+
+    # Prefer active-desktop unminimized windows first
+    candidates.sort(key=lambda item: (1 if item[0].get("cloaked") else 0, 1 if item[3] else 0))
+
+    for w, title, pname, _iconic in candidates:
+        if skip_chrome and "chrome" in pname and "brave" not in pname:
             continue
-        pname = ""
         try:
-            import psutil
-            pname = psutil.Process(w["pid"]).name().lower()
-        except Exception:
-            pass
-        if pname:
-            if pname in ("brave.exe", "brave"):
-                is_browser = True
-            elif "chrome" in pname and not has_brave_proc:
-                is_browser = True
-            else:
-                is_browser = False
-        else:
-            is_browser = (tlow == "brave" or tlow.endswith("- brave"))
-        if not is_browser:
-            continue
-        try:
-            c = auto.ControlFromHandle(w["hwnd"])
+            c = _uia_ctrl_from_handle(w["hwnd"])
             if c is None:
                 continue
-            has_ob = omnibox(c) is not None
-            has_doc = True if has_ob else (page_document(c) is not None)
-            if pname:
-                if has_ob or has_doc:
-                    wins.append(c)
-                    titles.append(title[:50])
-            elif has_ob:
+            if pname in ("brave.exe", "brave") or ("chrome" in pname and not skip_chrome):
+                # Real browser process + Chrome_WidgetWin_1 + valid geometry/title:
+                # do NOT drop during tab navigation when UIA omnibox/DocumentControl hasn't hydrated yet.
                 wins.append(c)
                 titles.append(title[:50])
+            else:
+                has_ob = omnibox(c) is not None
+                has_doc = True if has_ob else (page_document(c) is not None)
+                if has_ob or has_doc or bool(tab_items(c)):
+                    wins.append(c)
+                    titles.append(title[:50])
         except Exception:
             continue
     _tab_trace("BRAVE_WINDOWS", f"count={len(wins)} titles={titles}")
@@ -601,7 +693,59 @@ def brave_windows() -> list:
 
 
 def omnibox(win):
-    return uia_find(win, control_type="EditControl", class_name="OmniboxViewViews", first=True)
+    win_rect = ctrl_rect(win)
+    win_top = win_rect[1] if win_rect else None
+    dpi_scale = 1.0
+    if IS_WIN:
+        try:
+            hwnd = getattr(win, "NativeWindowHandle", 0) or 0
+            u = ctypes.windll.user32
+            if hwnd and hasattr(u, "GetDpiForWindow"):
+                dpi = u.GetDpiForWindow(hwnd)
+                if dpi:
+                    dpi_scale = max(1.0, min(3.0, dpi / 96.0))
+        except Exception:
+            pass
+    chrome_band = int(round(160 * dpi_scale))
+    ob = uia_find(win, control_type="EditControl", class_name="OmniboxViewViews", first=True)
+    if ob is not None:
+        return ob
+    doc = page_document(win)
+    doc_rect = ctrl_rect(doc) if doc is not None else None
+    doc_top = doc_rect[1] if doc_rect else None
+    for e in uia_find(win, control_type="EditControl"):
+        try:
+            cls = (getattr(e, "ClassName", "") or "").strip()
+        except Exception:
+            cls = ""
+        nm = ctrl_name(e).lower()
+        if any(bad in nm for bad in ("tab search", "find in page", "search tabs", "filter")):
+            continue
+        if cls == "OmniboxViewViews" or "omnibox" in cls.lower():
+            return e
+        if any(k in nm for k in ("address and search", "address bar", "web address", "enter address", "location bar", "omnibox")):
+            return e
+        try:
+            aid = (getattr(e, "AutomationId", "") or "").strip()
+        except Exception:
+            aid = ""
+        rect = ctrl_rect(e)
+        above_doc = (doc_top is None) or (rect is not None and rect[1] < doc_top)
+        in_top_chrome = (win_top is None) or (rect is not None and rect[1] <= win_top + chrome_band)
+        if not above_doc or not in_top_chrome:
+            continue
+        is_view_id = bool(re.match(r"^view_\d+$", aid)) or ("omnibox" in aid.lower()) or ("location" in cls.lower())
+        if is_view_id:
+            val = ""
+            try:
+                val = (e.GetValuePattern().Value or "").strip().lower()
+            except Exception:
+                val = ""
+            if any(k in nm for k in ("address", "url", "location")) or val.startswith(("http://", "https://", "brave://", "chrome://")):
+                return e
+        if "address" in nm or "url" in nm:
+            return e
+    return None
 
 
 def omnibox_url(win) -> str:
@@ -727,19 +871,118 @@ def locate_site_window(site: str):
     return None
 
 
-def navigate_verified_tab(win, url: str) -> bool:
-    ob = omnibox(win)
-    if ob is None:
-        _tab_trace("NAVIGATE_TAB", f"url={url} ok=False reason=no_omnibox")
-        return False
+def _site_for_url(url: str) -> tuple[str, dict]:
+    for s_name, cfg in SITES.items():
+        if _url_matches_host(url, cfg["host"]):
+            return s_name, cfg
     try:
-        ob.GetValuePattern().SetValue(url)
-        ob.SendKeys("{Enter}", waitTime=0.05)
-        _tab_trace("NAVIGATE_TAB", f"url={url} ok=True")
+        hn = (urllib.parse.urlparse(normalize_url(url)).hostname or "").lower().lstrip(".")
+    except Exception:
+        hn = ""
+    return "", {"host": hn, "hints": (hn.split(".")[0],) if hn else ()}
+
+
+def navigate_verified_tab(win, url: str, site: str = "") -> bool:
+    target_url = normalize_url(url)
+    s_name, cfg = ((site, SITES[site]) if site in SITES else _site_for_url(target_url))
+    host = cfg.get("host", "")
+    hints = cfg.get("hints", ())
+
+    # Verify win's active tab actually belongs to this target site before navigating
+    live_url = omnibox_url(win)
+    if live_url:
+        if host and not _url_matches_host(live_url, host):
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=host_mismatch live={live_url!r}")
+            return False
+    else:
+        matched, _u, title_seen = _window_matches_site(win, host, hints) if host else (False, "", "")
+        if not matched:
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=unverified_tab title={title_seen[:48]!r}")
+            return False
+
+    hwnd = 0
+    try:
+        hwnd = int(getattr(win, "NativeWindowHandle", 0) or 0)
+    except Exception:
+        hwnd = 0
+
+    ob = omnibox(win)
+    if ob is not None:
+        try:
+            if hwnd:
+                focus_hwnd(hwnd)
+            try:
+                ob.SetFocus()
+            except Exception:
+                pass
+            ob.GetValuePattern().SetValue(target_url)
+            ob.SendKeys("{Enter}", waitTime=0.05)
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=True method=omnibox site={s_name or host}")
+            return True
+        except Exception as e:
+            _tab_trace("NAVIGATE_TAB_UIA_ERR", f"url={target_url} err={e}")
+
+    # Fallback when omnibox control is unavailable/unresponsive: safely focus verified window and use Ctrl+L
+    if not hwnd or not focus_hwnd(hwnd):
+        _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=no_omnibox_focus_failed")
+        return False
+    if IS_WIN and user32.GetForegroundWindow() != hwnd:
+        _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=no_omnibox_not_foreground")
+        return False
+
+    try:
+        time.sleep(0.08)
+        if IS_WIN and user32.GetForegroundWindow() != hwnd:
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=lost_foreground_before_ctrl_l")
+            return False
+        press("ctrl", "l")
+        time.sleep(0.09)
+        ob_after = omnibox(win)
+        if ob_after is not None:
+            try:
+                cur_val = (ob_after.GetValuePattern().Value or "").strip()
+            except Exception:
+                cur_val = ""
+            if cur_val and host and not _url_matches_host(cur_val, host):
+                _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=ctrl_l_host_mismatch live={cur_val!r}")
+                return False
+            try:
+                ob_after.GetValuePattern().SetValue(target_url)
+                ob_after.SendKeys("{Enter}", waitTime=0.05)
+                _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=True method=ctrl_l_omnibox")
+                return True
+            except Exception:
+                pass
+        if IS_WIN and user32.GetForegroundWindow() != hwnd:
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=lost_foreground_before_paste")
+            return False
+        if set_clipboard_text(target_url):
+            press("ctrl", "v")
+        elif not type_text(target_url):
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=ctrl_l_input_failed")
+            return False
+        time.sleep(0.08)
+        press("enter")
+        time.sleep(0.35)
+        post_url = omnibox_url(win)
+        if post_url and host and not _url_matches_host(post_url, host):
+            _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False reason=post_url_mismatch post={post_url!r}")
+            return False
+        _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=True method=ctrl_l")
         return True
     except Exception as e:
-        _tab_trace("NAVIGATE_TAB", f"url={url} ok=False err={e}")
+        _tab_trace("NAVIGATE_TAB", f"url={target_url} ok=False err={e}")
         return False
+
+
+def _match_site_or_tab(cfg: dict, site: str):
+    host = cfg["host"]
+    hints = cfg.get("hints", ())
+    wins = brave_windows()
+    for w in wins:
+        if _window_matches_site(w, host, hints)[0]:
+            return w
+    return None
 
 
 def prepare_site(site: str, url: str, navigate: bool):
@@ -752,7 +995,7 @@ def prepare_site(site: str, url: str, navigate: bool):
         except Exception:
             pass
         if navigate and url:
-            nav_ok = navigate_verified_tab(win, url)
+            nav_ok = navigate_verified_tab(win, url, site=site)
             if not nav_ok:
                 _tab_trace("PREPARE_SITE_NAV_FALLBACK", f"site={site} url={url}")
             else:
@@ -773,11 +1016,16 @@ def prepare_site(site: str, url: str, navigate: bool):
         _tab_trace("PREPARE_SITE_LAUNCH_FAIL", f"site={site} url={target_url}")
         return None, "failed"
 
-    win = wait_for(
-        lambda: next((w for w in brave_windows() if _window_matches_site(w, cfg["host"], cfg.get("hints", ()))[0]), None),
-        5.5,
-        0.25,
-    )
+    win = wait_for(lambda: _match_site_or_tab(cfg, site), 6.5, 0.25)
+    if win is None:
+        win = locate_site_window(site)
+    if win is None:
+        win = wait_for(lambda: locate_site_window(site), 1.5, 0.35)
+    if win is not None:
+        try:
+            focus_hwnd(win.NativeWindowHandle)
+        except Exception:
+            pass
     _tab_trace("PREPARE_SITE", f"site={site} how=new url={target_url} win_found={win is not None}")
     return win, "new"
 
@@ -800,6 +1048,44 @@ def spotify_candidates(win) -> list[dict]:
 def _page_title(win) -> str:
     d = page_document(win)
     return ctrl_name(d) if d is not None else ""
+
+
+def _window_matches_search_query(win, query: str, site: str) -> bool:
+    """Return True when win already shows search results matching all normalized query tokens on that site's host."""
+    q_toks = _tokens(query)
+    if not q_toks or win is None:
+        return False
+    cfg = SITES.get(site, {})
+    host = cfg.get("host", "")
+    live_url = omnibox_url(win).lower()
+    if live_url and host and not _url_matches_host(live_url, host):
+        return False
+    if site == "spotify":
+        if "/search/" in live_url:
+            u_toks = _tokens(urllib.parse.unquote_plus(live_url))
+            if all(qt in u_toks for qt in q_toks):
+                return True
+        if live_url:
+            return False
+        title_txt = f"{_page_title(win)} {ctrl_name(win)}".lower()
+        t_toks = _tokens(title_txt)
+        return ("search" in title_txt and "spotify" in title_txt and all(qt in t_toks for qt in q_toks))
+    if site == "youtube":
+        if "search_query=" in live_url:
+            try:
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(normalize_url(live_url)).query)
+                sq = " ".join(qs.get("search_query", []))
+            except Exception:
+                sq = urllib.parse.unquote_plus(live_url)
+            u_toks = _tokens(sq or urllib.parse.unquote_plus(live_url))
+            if all(qt in u_toks for qt in q_toks):
+                return True
+        if live_url:
+            return False
+        title_txt = f"{_page_title(win)} {ctrl_name(win)}".lower()
+        t_toks = _tokens(title_txt)
+        return ("youtube" in title_txt and all(qt in t_toks for qt in q_toks))
+    return False
 
 
 def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "", title: str = "") -> str:
@@ -834,7 +1120,22 @@ def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "", t
 
     searching = bool(song_query) and act != "play_visible_option"
     url = f"https://open.spotify.com/search/{urllib.parse.quote(song_query.strip())}/tracks" if searching else ""
-    win, how = prepare_site("spotify", url or SITES["spotify"]["home"], navigate=searching)
+    already_on_search = False
+    win = None
+    how = ""
+    if searching and act == "search_and_play":
+        existing = locate_site_window("spotify")
+        if existing is not None and _window_matches_search_query(existing, song_query, "spotify"):
+            win, how = existing, "existing"
+            already_on_search = True
+            try:
+                focus_hwnd(win.NativeWindowHandle)
+            except Exception:
+                pass
+            _tab_trace("SPOTIFY_REUSE_SEARCH", f"query={song_query!r} title={(_page_title(win) or ctrl_name(win))[:48]!r}")
+
+    if win is None:
+        win, how = prepare_site("spotify", url or SITES["spotify"]["home"], navigate=searching)
     if win is None:
         if how == "new":
             _tab_trace("SPOTIFY_SEARCH_NEW_TAB", f"query={song_query!r}")
@@ -849,11 +1150,15 @@ def execute_spotify_tool(action: str, song_query: str = "", ordinal: str = "", t
             _tab_trace("SPOTIFY_FALLBACK_WEBBROWSER", f"url={url or SITES['spotify']['home']}")
             return f"Opened Spotify for '{song_query}', sir."
 
-    if searching:
-        wait_for(lambda: "/search/" in omnibox_url(win).lower(), 4.5, 0.2)
-    cands = wait_for(lambda: spotify_candidates(win), 5.5, 0.3)
+    if searching and not already_on_search:
+        wait_for(
+            lambda: _window_matches_search_query(win, song_query, "spotify") or "/search/" in omnibox_url(win).lower(),
+            4.5,
+            0.2,
+        )
+    cands = wait_for(lambda: spotify_candidates(win), 7.5, 0.3)
     if not cands:
-        _tab_trace("SPOTIFY_NO_CANDIDATES", f"how={how} query={song_query!r}")
+        _tab_trace("SPOTIFY_NO_CANDIDATES", f"how={how} reused={already_on_search} query={song_query!r}")
         if song_query:
             return f"Opened Spotify for '{song_query}', sir, though no playable tracks appeared yet."
         return "Spotify is open, sir, though I couldn't find playable tracks on the page."
@@ -918,20 +1223,38 @@ def execute_youtube_tool(action: str, search_query: str = "", ordinal: str = "",
 
     searching = bool(search_query)
     url = f"{home}/results?search_query={urllib.parse.quote(search_query.strip())}" if searching else ""
-    win, how = prepare_site("youtube", url or home, navigate=searching)
+    already_on_search = False
+    win = None
+    how = ""
+    if searching:
+        existing = locate_site_window("youtube")
+        if existing is not None and _window_matches_search_query(existing, search_query, "youtube"):
+            win, how = existing, "existing"
+            already_on_search = True
+            try:
+                focus_hwnd(win.NativeWindowHandle)
+            except Exception:
+                pass
+            _tab_trace("YOUTUBE_REUSE_SEARCH", f"query={search_query!r}")
+    if win is None:
+        win, how = prepare_site("youtube", url or home, navigate=searching)
     if win is None:
         if how != "new":
             webbrowser.open(url or home)
             _tab_trace("YOUTUBE_FALLBACK_WEBBROWSER", f"url={url or home}")
         return f"Opened YouTube search for {search_query}, sir." if searching else "Opened YouTube, sir."
 
-    if searching:
-        wait_for(lambda: "search_query=" in omnibox_url(win).lower(), 4.5, 0.2)
-        if act == "search":
-            _tab_trace("YOUTUBE_SEARCH_DONE", f"url={omnibox_url(win)}")
-            return f"Searched YouTube for {search_query}, sir."
+    if searching and not already_on_search:
+        wait_for(
+            lambda: _window_matches_search_query(win, search_query, "youtube") or "search_query=" in omnibox_url(win).lower(),
+            4.5,
+            0.2,
+        )
+    if searching and act == "search":
+        _tab_trace("YOUTUBE_SEARCH_DONE", f"url={omnibox_url(win)}")
+        return f"Searched YouTube for {search_query}, sir."
 
-    cands = wait_for(lambda: youtube_candidates(win), 5.5, 0.3)
+    cands = wait_for(lambda: youtube_candidates(win), 7.5, 0.3)
     if not cands:
         _tab_trace("YOUTUBE_NO_CANDIDATES", f"how={how} query={search_query!r}")
         return f"Opened YouTube search for {search_query}, sir." if searching else "YouTube is open, sir."
@@ -1305,20 +1628,74 @@ def set_clipboard_text(text: str) -> bool:
     return False
 
 
+_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]")
+_TAB_TRACE_FAIL_MARKERS = (
+    "ok=False", "win_found=False", "confirmed=False", "NAV_FALLBACK",
+    "LAUNCH_EXC", "LAUNCH_FAIL", "NO_CANDIDATES", "URL_UNVERIFIED",
+    "NO_COMPOSER", "NEON_ERR", "BRAVE_WINDOWS | count=0",
+)
+
+
+def _parse_log_ts(line: str) -> float | None:
+    m = _LOG_TS_RE.match(line or "")
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return None
+
+
 def _read_recent_aero_errors(max_lines: int = 12) -> list[str]:
     if not os.path.exists(COMMS_LOG_FILE):
         return []
-    markers = ("[TOOL_ERROR]", "[AERO_ERR]", "[STT_WARN]", "[VISION_WARN]", "[GROQ_ERR]", "[LAUNCH_TAB_ERR]", "[LAUNCH_TAB_FAIL]")
+    markers = (
+        "[TOOL_ERROR]", "[AERO_ERR]", "[STT_ERR]", "[STT_WARN]",
+        "[VISION_ERR]", "[VISION_WARN]", "[GROQ_ERR]", "[GEMINI_ERR]",
+        "[TURN_ERR]", "[MIC_ERR]", "[TTS_ERR]", "[ANTIGRAVITY_ERR]",
+        "[ANTIGRAVITY_WS_ERR]", "[LAUNCH_TAB_ERR]", "[LAUNCH_TAB_FAIL]",
+    )
     try:
         with open(COMMS_LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
-            tail = f.readlines()[-250:]
-        hits = [ln.strip() for ln in tail if any(m in ln for m in markers)]
-        return hits[-max_lines:]
+            tail = f.readlines()[-600:]
     except Exception:
         return []
 
+    now = time.time()
+    real_hits: list[tuple[float | None, str]] = []
+    last_synthetic_idx = -10
+    last_synthetic_ts: float | None = None
 
-def _send_vscode_ws(msg_payload: dict, timeout: float = 1.6) -> dict | None:
+    for idx, raw in enumerate(tail):
+        ln = raw.strip()
+        if not ln:
+            continue
+        ts = _parse_log_ts(ln)
+        if "[DEVANG]: test user query" in ln or "[DEVANG]: debug question" in ln:
+            last_synthetic_idx = idx
+            last_synthetic_ts = ts
+            continue
+
+        is_err = any(m in ln for m in markers)
+        is_tab_fail = ("[TAB_TRACE]" in ln and any(tm in ln for tm in _TAB_TRACE_FAIL_MARKERS))
+        if not (is_err or is_tab_fail):
+            continue
+
+        # Skip synthetic unit-test outage errors adjacent to `[DEVANG]: test user query`
+        if "[AERO_ERR]: Connection refused" in ln and (idx - last_synthetic_idx) <= 3:
+            if ts is None or last_synthetic_ts is None or abs(ts - last_synthetic_ts) <= 3.0:
+                continue
+
+        real_hits.append((ts, ln))
+
+    if not real_hits:
+        return []
+    fresh = [ln for ts, ln in real_hits if ts is None or (now - ts) <= 86400.0]
+    chosen = fresh if fresh else [ln for _, ln in real_hits]
+    return chosen[-max_lines:]
+
+
+def _send_vscode_ws(msg_payload: dict, timeout: float = 2.6) -> dict | None:
     try:
         import asyncio
         import concurrent.futures
@@ -1327,7 +1704,7 @@ def _send_vscode_ws(msg_payload: dict, timeout: float = 1.6) -> dict | None:
         async def _run():
             for port in (8766, 8765):
                 try:
-                    async with websockets.connect(f"ws://localhost:{port}", open_timeout=0.7) as ws:
+                    async with websockets.connect(f"ws://127.0.0.1:{port}", open_timeout=0.8) as ws:
                         await ws.send(json.dumps(msg_payload))
                         raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
                         return json.loads(raw)
@@ -1354,7 +1731,7 @@ def _resolve_agy_exe() -> str:
 
 
 def _find_vscode_ide_windows() -> list[dict]:
-    """Find real VS Code / Antigravity IDE windows (never Brave tabs)."""
+    """Find real VS Code / Antigravity IDE windows (never Brave tabs), prioritizing Antigravity."""
     matches = []
     for w in list_top_windows():
         if w["cls"] != "Chrome_WidgetWin_1":
@@ -1362,12 +1739,7 @@ def _find_vscode_ide_windows() -> list[dict]:
         title = (w.get("title") or "").strip()
         if not title or "aeroos" in title.lower():
             continue
-        pname = ""
-        try:
-            import psutil
-            pname = psutil.Process(w["pid"]).name().lower()
-        except Exception:
-            pass
+        pname = _pid_name(w["pid"])
         if pname:
             if pname in ("brave.exe", "brave", "chrome.exe", "msedge.exe"):
                 continue
@@ -1376,7 +1748,122 @@ def _find_vscode_ide_windows() -> list[dict]:
             is_ide = title.endswith((" - Visual Studio Code", " - Antigravity", " - Cursor"))
         if is_ide:
             matches.append(w)
-    return sorted(matches, key=lambda w: 1 if w.get("cloaked") else 0)
+
+    def _rank(w: dict) -> tuple[int, int, int]:
+        tl = (w.get("title") or "").lower()
+        return (
+            1 if w.get("cloaked") else 0,
+            0 if "antigravity" in tl else 1,
+            0 if "aero" in tl else 1,
+        )
+
+    return sorted(matches, key=_rank)
+
+
+def _is_safe_antigravity_focus() -> bool:
+    """Fail-closed guard: allow Ctrl+V only when focused control looks like Antigravity chat input (never editor/terminal/Explorer)."""
+    if not HAS_UIA or auto is None:
+        return False
+    try:
+        fc = auto.GetFocusedControl()
+        if fc is None:
+            return False
+        ct = (getattr(fc, "ControlTypeName", "") or "").lower()
+        cls = (getattr(fc, "ClassName", "") or "").lower()
+        aid = (getattr(fc, "AutomationId", "") or "").lower()
+        nm = ctrl_name(fc).lower()
+        if "monaco-editor" in cls or "xterm" in cls:
+            return False
+        if ct in ("treeitemcontrol", "listitemcontrol", "menuitemcontrol", "tabitemcontrol", "panecontrol", "windowcontrol"):
+            return False
+        if re.search(r",\s*editor\b", nm) or "integrated terminal" in nm or "file explorer" in nm:
+            return False
+        if any(ext in nm for ext in (".py", ".js", ".ts", ".html", ".css", ".json", ".md")) and "editor" in nm:
+            return False
+        if ct in ("editcontrol", "documentcontrol"):
+            if any(k in nm for k in ("chat", "ask", "antigravity", "agent", "message", "prompt", "instruction")) or any(
+                k in aid for k in ("chat", "antigravity", "composer", "prompt", "input")
+            ):
+                return True
+            if "find" in nm or "search" in nm or "command palette" in nm:
+                return False
+            # Ambiguous text area without chat cues: fail closed so Antigravity toggleChatFocus runs first
+            return False
+        return False
+    except Exception:
+        return False
+
+
+def _focus_and_submit_antigravity_ide(prompt_text: str, vs_wins: list[dict] | None = None) -> tuple[bool, bool, str]:
+    """Focus the VS Code / Antigravity window, verify foreground + non-editor focus, then paste & submit."""
+    wins = vs_wins if vs_wins is not None else _find_vscode_ide_windows()
+    if not wins:
+        return False, False, "no_ide_window"
+    ide_hwnd = int(wins[0]["hwnd"])
+    if not focus_hwnd(ide_hwnd):
+        return False, False, "focus_failed"
+    if IS_WIN and user32.GetForegroundWindow() != ide_hwnd:
+        return False, False, "not_foreground"
+
+    clean = (prompt_text or "").strip()
+    if not clean or clean.lower() == "ping":
+        return True, False, "focused_only"
+
+    set_clipboard_text(clean)
+    time.sleep(0.22)
+    if IS_WIN and user32.GetForegroundWindow() != ide_hwnd:
+        return False, False, "lost_foreground"
+
+    if not _is_safe_antigravity_focus():
+        _send_vscode_ws({"action": "antigravity.toggleChatFocus", "args": ["focus"]})
+        time.sleep(0.2)
+        if not _is_safe_antigravity_focus():
+            return True, False, "chat_not_focused"
+
+    press("ctrl", "v")
+    time.sleep(0.12)
+    press("enter")
+    time.sleep(0.05)
+    return True, True, "submitted"
+
+
+def _run_agy_cli(full_prompt: str, continue_session: bool = False) -> str:
+    """Invoke headless agy.exe cleanly with DEVNULL stdin and verify it doesn't exit immediately with error."""
+    agy_bin = _resolve_agy_exe()
+    if not agy_bin:
+        return "Antigravity bridge is offline, sir, though I copied the structured prompt to your clipboard."
+    log_path = os.path.join(tempfile.gettempdir(), "aero_antigravity_cli.log")
+    try:
+        args = [agy_bin]
+        if continue_session:
+            args.append("--continue")
+        args.extend(["-p", full_prompt, "--mode", "auto"])
+        with open(log_path, "wb") as lf:
+            proc = subprocess.Popen(
+                args,
+                cwd=BASE_DIR,
+                stdin=subprocess.DEVNULL,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW if IS_WIN else 0,
+            )
+        _log_comms_line("ANTIGRAVITY_CLI", f"pid={proc.pid} exe={agy_bin}")
+        time.sleep(0.6)
+        rc = proc.poll()
+        if rc is not None and rc != 0:
+            err_tail = ""
+            try:
+                err_tail = open(log_path, "r", encoding="utf-8", errors="ignore").read()[-220:].strip()
+            except Exception:
+                pass
+            _log_comms_line("ANTIGRAVITY_ERR", f"agy rc={rc} {err_tail}")
+            return f"Antigravity headless agent failed (exit {rc}); your prompt is on the clipboard, sir."
+        if rc == 0:
+            return "Antigravity headless agent completed the task, sir."
+        return "Dispatched task to Antigravity headless agent, sir."
+    except Exception as e:
+        _log_comms_line("ANTIGRAVITY_ERR", str(e))
+        return "Antigravity bridge is offline, sir, though I copied the structured prompt to your clipboard."
 
 
 def execute_antigravity_tool(prompt: str = "", self_heal: bool = False) -> str:
@@ -1387,6 +1874,9 @@ def execute_antigravity_tool(prompt: str = "", self_heal: bool = False) -> str:
         k in low for k in ("self_heal", "self-heal", "heal", "fix", "debug", "error", "crash", "diagnose", "log")
     )
     is_review = any(k in low for k in ("review", "audit", "inspect file", "check code"))
+    wants_new_conv = wants_heal or any(
+        k in low for k in ("new conversation", "new chat", "fresh", "build", "create", "make me", "upgrade", "add ")
+    )
 
     if wants_heal:
         errs = _read_recent_aero_errors()
@@ -1401,17 +1891,22 @@ def execute_antigravity_tool(prompt: str = "", self_heal: bool = False) -> str:
     else:
         full_prompt = clean_prompt or "Focus Antigravity assistant."
 
+    has_actionable = bool(clean_prompt) or wants_heal
     _log_comms_line("ANTIGRAVITY", f"self_heal={wants_heal} review={is_review} prompt={full_prompt[:180]}")
     set_clipboard_text(full_prompt)
 
     force_cli = any(k in low for k in ("headless", "cli", "agy.exe", "background repair"))
     if not force_cli:
-        resp = _send_vscode_ws({"action": "trigger_antigravity", "payload": full_prompt, "review": is_review})
-        if resp and resp.get("status") == "success":
-            vs_wins = _find_vscode_ide_windows()
-            if vs_wins:
-                focus_hwnd(vs_wins[0]["hwnd"])
-            return "Opened Antigravity in VS Code with your prompt ready on the clipboard, sir."
+        vs_wins = _find_vscode_ide_windows()
+        if vs_wins:
+            focus_hwnd(vs_wins[0]["hwnd"])
+
+        resp = _send_vscode_ws({
+            "action": "trigger_antigravity",
+            "payload": full_prompt,
+            "review": is_review,
+            "newConversation": wants_new_conv,
+        })
         if resp and resp.get("status") == "error" and "unknown action" in str(resp.get("error", "")).lower():
             # Older in-memory aero-bridge: invoke exact Antigravity command IDs directly (never trigger_chat / Copilot)
             if is_review:
@@ -1419,25 +1914,27 @@ def execute_antigravity_tool(prompt: str = "", self_heal: bool = False) -> str:
             focus_resp = _send_vscode_ws({"action": "antigravity.panel.focus", "args": []})
             _send_vscode_ws({"action": "antigravity.toggleChatFocus", "args": ["focus"]})
             if focus_resp and focus_resp.get("status") == "success":
-                vs_wins = _find_vscode_ide_windows()
-                if vs_wins:
-                    focus_hwnd(vs_wins[0]["hwnd"])
-                return "Focused Antigravity in VS Code with your prompt ready on the clipboard, sir."
+                resp = {**focus_resp, "result": {"clipboardWritten": True, "focusedChat": True}}
 
-    agy_bin = _resolve_agy_exe()
-    if agy_bin:
-        try:
-            args = [agy_bin]
-            if "continue" in low:
-                args.append("--continue")
-            args.extend(["-p", full_prompt, "--mode", "auto"])
-            proc = subprocess.Popen(args, cwd=BASE_DIR, creationflags=CREATE_NO_WINDOW if IS_WIN else 0)
-            _log_comms_line("ANTIGRAVITY_CLI", f"pid={proc.pid} exe={agy_bin}")
-            return "Dispatched task to Antigravity headless agent, sir."
-        except Exception as e:
-            _log_comms_line("ANTIGRAVITY_ERR", str(e))
+        if resp and resp.get("status") == "success":
+            res_obj = resp.get("result")
+            if isinstance(res_obj, dict) and res_obj.get("submittedInIde"):
+                return "Submitted your prompt to Antigravity in VS Code, sir."
+            if has_actionable and isinstance(res_obj, dict) and res_obj.get("clipboardWritten") and vs_wins:
+                _focused, submitted, detail = _focus_and_submit_antigravity_ide(full_prompt, vs_wins=vs_wins)
+                if submitted:
+                    _log_comms_line("ANTIGRAVITY_SUBMITTED", f"self_heal={wants_heal} detail={detail}")
+                    if wants_heal:
+                        return "Submitted your self-heal diagnostics to Antigravity in VS Code, sir."
+                    return "Submitted your prompt to Antigravity in VS Code, sir."
+            elif vs_wins:
+                focus_hwnd(vs_wins[0]["hwnd"])
+            return "Opened Antigravity in VS Code with your prompt ready on the clipboard, sir."
 
-    return "Antigravity bridge is offline, sir, though I copied the structured prompt to your clipboard."
+        if resp and resp.get("status") == "error":
+            _log_comms_line("ANTIGRAVITY_WS_ERR", str(resp.get("error", "")))
+
+    return _run_agy_cli(full_prompt, continue_session="continue" in low)
 
 
 def execute_gemini_neon_tool(prompt: str = "") -> str:
@@ -1837,6 +2334,97 @@ def lock_workstation() -> str:
     return "Lock screen is only supported on Windows, sir."
 
 
+def ensure_active_editable_focus(timeout_s: float = 1.4) -> bool:
+    """Generically ensure an editable text box / composer in the active window is ready before typing (zero hardcoding)."""
+    if not HAS_UIA or auto is None or not IS_WIN:
+        return False
+
+    def _is_writable_focus() -> bool:
+        try:
+            fc = auto.GetFocusedControl()
+            if fc is None:
+                return False
+            ct = (getattr(fc, "ControlTypeName", "") or "").lower()
+            cls = (getattr(fc, "ClassName", "") or "").lower()
+            if "omnibox" in cls:
+                return False
+            if ct in ("editcontrol", "comboboxcontrol"):
+                return True
+            if ct == "documentcontrol":
+                # Focused contenteditable web/app surface is valid only when it isn't readonly root page body
+                try:
+                    vp = fc.GetValuePattern()
+                    if vp is not None and not getattr(vp, "IsReadOnly", False):
+                        return True
+                except Exception:
+                    pass
+                nm = ctrl_name(fc).lower()
+                if any(k in nm for k in ("ask", "message", "chat", "type", "prompt", "compose", "reply", "search", "comment", "note", "editor")):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    deadline = time.time() + max(0.2, timeout_s)
+    while time.time() < deadline:
+        if _is_writable_focus():
+            return True
+        tw = get_target_window()
+        if tw is not None:
+            root = _uia_ctrl_from_handle(tw["hwnd"])
+            scope = (page_document(root) if root and tw["cls"] == "Chrome_WidgetWin_1" else None) or root
+            if scope is not None:
+                cands = []
+                for e in uia_find(scope, control_types=("EditControl", "ComboBoxControl", "DocumentControl")):
+                    if e is scope or ctrl_offscreen(e):
+                        continue
+                    ct = (getattr(e, "ControlTypeName", "") or "").lower()
+                    if ct == "documentcontrol":
+                        # Only accept nested contenteditable DocumentControl (not readonly browser wrapper)
+                        is_editable_doc = False
+                        try:
+                            vp = e.GetValuePattern()
+                            if vp is not None and not getattr(vp, "IsReadOnly", True):
+                                is_editable_doc = True
+                        except Exception:
+                            pass
+                        nm_doc = ctrl_name(e).lower()
+                        if not is_editable_doc and not any(
+                            k in nm_doc for k in ("ask", "message", "prompt", "chat", "compose", "reply", "comment", "editor")
+                        ):
+                            continue
+                    rect = ctrl_rect(e)
+                    if not rect:
+                        continue
+                    cls = (getattr(e, "ClassName", "") or "").lower()
+                    if "omnibox" in cls:
+                        continue
+                    nm = ctrl_name(e).lower()
+                    w = rect[2] - rect[0]
+                    h = rect[3] - rect[1]
+                    if w < 60 or h < 14:
+                        continue
+                    # Score main composers/inputs higher by size & prompt/search keywords (completely site-agnostic)
+                    score = min(300, w // 4 + h)
+                    if any(k in nm for k in ("ask", "message", "prompt", "chat", "reply", "search", "compose", "comment", "input", "type")):
+                        score += 220
+                    if "find" in nm or "filter" in nm:
+                        score -= 180
+                    cands.append((score, e))
+                if cands:
+                    cands.sort(key=lambda t: t[0], reverse=True)
+                    best = cands[0][1]
+                    try:
+                        best.SetFocus()
+                    except Exception:
+                        pass
+                    if uia_activate(best):
+                        time.sleep(0.06)
+                        return True
+        time.sleep(0.12)
+    return _is_writable_focus()
+
+
 def execute_app_tool(action: str, target: str = "", text: str = "") -> str:
     """Handle desktop app launching, Unicode typing, hotkey chords, screenshots, and locking."""
     act = (action or "").lower().strip()
@@ -1849,6 +2437,22 @@ def execute_app_tool(action: str, target: str = "", text: str = "") -> str:
                 return f"I couldn't find or focus {target} to type into, sir."
         if not text:
             return "Tell me what text to type, sir."
+        if not target:
+            focused_ok = False
+            try:
+                focused_ok = bool(ensure_active_editable_focus(timeout_s=1.2))
+            except Exception:
+                focused_ok = False
+            if not focused_ok and IS_WIN:
+                try:
+                    fg = ctypes.windll.user32.GetForegroundWindow()
+                    p = wintypes.DWORD()
+                    ctypes.windll.user32.GetWindowThreadProcessId(fg, ctypes.byref(p))
+                    pname = _pid_name(p.value)
+                    if pname in ("brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe"):
+                        return "I couldn't find an active text box on this page to type into, sir."
+                except Exception:
+                    pass
         if type_text(text):
             return "Typed that, sir."
         return "I couldn't send keyboard input here, sir."
@@ -1953,6 +2557,7 @@ def execute_web_tool(action: str, query: str = "", to: str = "", subject: str = 
         url = normalize_url(query)
         _tab_trace("WEB_CMD", f"action=open_url url={url}")
         launch_brave_new_tab(url)
+        time.sleep(0.35)
         return f"Opened {urllib.parse.urlparse(url).netloc or url}, sir."
     if act == "google_search":
         q = (query or "").strip()

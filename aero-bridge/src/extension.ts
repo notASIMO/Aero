@@ -5,6 +5,9 @@ interface AeroMessage {
   action: string;
   payload?: any;
   args?: any[];
+  review?: boolean;
+  newConversation?: boolean;
+  submit?: boolean;
 }
 
 interface AeroResponse {
@@ -42,13 +45,13 @@ export function activate(context: vscode.ExtensionContext) {
       await startServer(port);
     }),
 
-    vscode.commands.registerCommand('aero-bridge.stopServer', () => {
-      stopServer();
+    vscode.commands.registerCommand('aero-bridge.stopServer', async () => {
+      await stopServer();
       vscode.window.showInformationMessage('Aero Bridge: WebSocket server stopped.');
     }),
 
     vscode.commands.registerCommand('aero-bridge.restartServer', async () => {
-      stopServer();
+      await stopServer();
       const config = vscode.workspace.getConfiguration('aeroBridge');
       const port = config.get<number>('port', 8766);
       await startServer(port);
@@ -76,7 +79,7 @@ export function activate(context: vscode.ExtensionContext) {
         const newPort = vscode.workspace.getConfiguration('aeroBridge').get<number>('port', 8766);
         if (newPort !== currentPort && wss) {
           log(`Port configuration changed to ${newPort}. Restarting server...`);
-          stopServer();
+          await stopServer();
           await startServer(newPort);
         }
       }
@@ -94,25 +97,25 @@ export function activate(context: vscode.ExtensionContext) {
 }
 
 export function deactivate() {
-  stopServer();
+  return stopServer();
 }
 
 /**
  * Starts the WebSocket server on the specified port.
  */
-function startServer(port: number): Promise<void> {
-  return new Promise((resolve) => {
-    if (wss) {
-      log('Server already running. Stopping previous instance...');
-      stopServer();
-    }
+async function startServer(port: number): Promise<void> {
+  if (wss) {
+    log('Server already running. Stopping previous instance...');
+    await stopServer();
+  }
 
+  return new Promise((resolve) => {
     currentPort = port;
     updateStatusBar('starting');
     log(`Starting WebSocket server on ws://localhost:${port}...`);
 
     try {
-      wss = new WebSocketServer({ port });
+      wss = new WebSocketServer({ host: '127.0.0.1', port });
 
       wss.on('listening', () => {
         log(`⚡ Aero Bridge listening on ws://localhost:${port}`);
@@ -122,6 +125,16 @@ function startServer(port: number): Promise<void> {
       });
 
       wss.on('connection', (ws: WebSocket, req) => {
+        // CSWSH protection: reject any browser-originated WebSocket connection carrying an Origin header.
+        if (req.headers.origin !== undefined) {
+          log(`Blocked WebSocket connection with Origin='${String(req.headers.origin)}' (CSWSH protection).`);
+          try {
+            ws.close(1008, 'Forbidden Origin');
+          } catch {
+            ws.terminate();
+          }
+          return;
+        }
         connectedClientsCount++;
         const clientIp = req.socket.remoteAddress || 'unknown';
         log(`Client connected from ${clientIp}. Total clients: ${connectedClientsCount}`);
@@ -181,26 +194,46 @@ function startServer(port: number): Promise<void> {
 }
 
 /**
- * Stops the WebSocket server and disconnects clients.
+ * Stops the WebSocket server and disconnects clients cleanly.
  */
-function stopServer() {
-  if (wss) {
+function stopServer(): Promise<void> {
+  return new Promise((resolve) => {
+    const serverToClose = wss;
+    wss = null;
+    connectedClientsCount = 0;
+    updateStatusBar('stopped');
+    if (!serverToClose) {
+      resolve();
+      return;
+    }
     try {
-      for (const client of wss.clients) {
-        if (client.readyState === WebSocket.OPEN) {
-          client.close(1000, 'Server stopping');
+      for (const client of serverToClose.clients) {
+        try {
+          if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING) {
+            client.close(1000, 'Server stopping');
+          }
+        } catch {
+          // ignore per-client close failures
         }
       }
-      wss.close();
-      log('WebSocket server stopped.');
+      let settled = false;
+      const finish = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+      const timer = setTimeout(finish, 800);
+      serverToClose.close(() => {
+        clearTimeout(timer);
+        log('WebSocket server stopped.');
+        finish();
+      });
     } catch (err: any) {
       log(`Error while closing server: ${err?.message || err}`);
-    } finally {
-      wss = null;
-      connectedClientsCount = 0;
-      updateStatusBar('stopped');
+      resolve();
     }
-  }
+  });
 }
 
 /**
@@ -235,7 +268,7 @@ async function handleIncomingMessage(ws: WebSocket, rawMessage: string) {
   const { action, payload, args } = parsed;
 
   try {
-    const executionResult = await executeAction(action, payload, args);
+    const executionResult = await executeAction(action, payload, args, parsed);
 
     const successResponse: AeroResponse = {
       status: 'success',
@@ -269,17 +302,128 @@ async function handleIncomingMessage(ws: WebSocket, rawMessage: string) {
   }
 }
 
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function extractPromptText(payload: any): string {
+  if (typeof payload === 'string') {
+    return payload.trim();
+  }
+  if (payload && typeof payload === 'object') {
+    const candidate = payload.prompt ?? payload.query ?? payload.text ?? payload.message ?? '';
+    return typeof candidate === 'string' ? candidate.trim() : '';
+  }
+  return '';
+}
+
+async function runAntigravityAction(
+  availableCommands: Set<string>,
+  payload?: any,
+  options: { review?: boolean; newConversation?: boolean; submit?: boolean } = {}
+): Promise<{ commandId: string; message: string; result?: any }> {
+  const promptText = extractPromptText(payload);
+  const isPing = promptText.toLowerCase() === 'ping';
+  const wantsReview = Boolean(options.review || (payload && typeof payload === 'object' && payload.review));
+  const wantsNewConv = Boolean(options.newConversation || (payload && typeof payload === 'object' && payload.newConversation));
+  const executed: string[] = [];
+  let clipboardWritten = false;
+  let focusedChat = false;
+  let submittedInIde = false;
+
+  if (promptText && !isPing) {
+    await vscode.env.clipboard.writeText(promptText);
+    clipboardWritten = true;
+  }
+
+  if (wantsNewConv && availableCommands.has('antigravity.startNewConversation')) {
+    await vscode.commands.executeCommand('antigravity.startNewConversation');
+    executed.push('antigravity.startNewConversation');
+    await sleep(150);
+  }
+
+  if (availableCommands.has('antigravity.panel.focus')) {
+    await vscode.commands.executeCommand('antigravity.panel.focus');
+    executed.push('antigravity.panel.focus');
+    await sleep(100);
+  }
+
+  if (wantsReview) {
+    const editor = vscode.window.activeTextEditor;
+    if (editor && !editor.selection.isEmpty && availableCommands.has('antigravity.insertSnippet')) {
+      await vscode.commands.executeCommand('antigravity.insertSnippet');
+      executed.push('antigravity.insertSnippet');
+    } else if (editor && availableCommands.has('antigravity.addFileToChat')) {
+      await vscode.commands.executeCommand('antigravity.addFileToChat');
+      executed.push('antigravity.addFileToChat');
+    }
+  }
+
+  if (availableCommands.has('antigravity.toggleChatFocus')) {
+    await vscode.commands.executeCommand('antigravity.toggleChatFocus', 'focus');
+    executed.push('antigravity.toggleChatFocus');
+    focusedChat = true;
+    await sleep(120);
+  } else if (executed.includes('antigravity.panel.focus')) {
+    focusedChat = true;
+  }
+
+  if (promptText && !isPing && options.submit !== false && availableCommands.has('antigravity.sendTextToChat')) {
+    try {
+      await vscode.commands.executeCommand('antigravity.sendTextToChat', promptText);
+      executed.push('antigravity.sendTextToChat');
+      submittedInIde = true;
+    } catch (_e) {
+    }
+  }
+
+  if (executed.length > 0) {
+    const primaryCommand = executed[0];
+    const readyForPaste = Boolean(promptText && !isPing && focusedChat && !submittedInIde);
+    log(`Antigravity routed via: ${executed.join(' -> ')} (clipboard=${clipboardWritten}, focusedChat=${focusedChat}, submitted=${submittedInIde})`);
+    return {
+      commandId: primaryCommand,
+      message: `Routed to Antigravity (${executed.join(', ')})`,
+      result: { executed, clipboardWritten, focusedChat, submittedInIde, readyForPaste }
+    };
+  }
+
+  const editor = vscode.window.activeTextEditor;
+  const fileName = editor ? editor.document.fileName : 'workspace';
+  vscode.window.showInformationMessage(`[Aero Bridge] Antigravity commands unavailable for ${fileName}; prompt copied to clipboard.`);
+  throw new Error('Antigravity extension commands are not registered or active in VS Code (prompt copied to clipboard).');
+}
+
+const SAFE_COMMAND_PREFIXES = [
+  'antigravity.',
+  'workbench.action.files.save',
+  'editor.action.'
+];
+
+const SAFE_EXACT_COMMANDS = new Set([
+  'workbench.action.terminal.toggleTerminal',
+  'workbench.action.terminal.focus'
+]);
+
+function isAllowedDirectCommand(commandId: string, customMap: Record<string, string>): boolean {
+  if (Object.values(customMap || {}).includes(commandId)) {
+    return true;
+  }
+  if (SAFE_EXACT_COMMANDS.has(commandId)) {
+    return true;
+  }
+  return SAFE_COMMAND_PREFIXES.some(prefix => commandId.startsWith(prefix));
+}
+
 /**
  * Maps an Aero action to VS Code command(s) and executes it.
  */
-async function executeAction(action: string, payload?: any, args?: any[]): Promise<{ commandId: string; message: string; result?: any }> {
+async function executeAction(action: string, payload?: any, args?: any[], rawMsg: Partial<AeroMessage> = {}): Promise<{ commandId: string; message: string; result?: any }> {
   // 1. Check custom user configuration mappings
   const config = vscode.workspace.getConfiguration('aeroBridge');
   const customMap = config.get<Record<string, string>>('customActionMap', {});
-  if (customMap[action]) {
+  if (Object.prototype.hasOwnProperty.call(customMap, action)) {
     const targetCommand = customMap[action];
     log(`Executing mapped command '${targetCommand}' for action '${action}'...`);
-    const cmdArgs = args ?? (payload !== undefined ? [payload] : []);
+    const cmdArgs = Array.isArray(args) ? args : (payload !== undefined ? [payload] : []);
     const res = await vscode.commands.executeCommand(targetCommand, ...cmdArgs);
     return {
       commandId: targetCommand,
@@ -288,88 +432,24 @@ async function executeAction(action: string, payload?: any, args?: any[]): Promi
     };
   }
 
-  // 2. Built-in action resolvers
+  // 2. Built-in action resolvers (strictly Antigravity — never Copilot)
   const availableCommands = new Set(await vscode.commands.getCommands(true));
 
   switch (action) {
+    case 'trigger_antigravity': {
+      return await runAntigravityAction(availableCommands, payload, {
+        review: Boolean(rawMsg.review || (payload && typeof payload === 'object' && payload.review)),
+        newConversation: Boolean(rawMsg.newConversation || (payload && typeof payload === 'object' && payload.newConversation)),
+        submit: rawMsg.submit !== false
+      });
+    }
+
     case 'trigger_review': {
-      // Prioritized list of review commands
-      const candidateCommands = [
-        'antigravity.review',
-        'antigravity.codeReview',
-        'workbench.action.chat.openReview',
-        'workbench.action.chat.open'
-      ];
-
-      const commandToRun = candidateCommands.find(cmd => availableCommands.has(cmd));
-
-      if (commandToRun) {
-        log(`Running review command: ${commandToRun}`);
-        let cmdArg: any = undefined;
-        if (payload) {
-          cmdArg = typeof payload === 'string' ? { query: `Review this code: ${payload}` } : payload;
-        } else {
-          cmdArg = { query: 'Review the current file for issues and optimizations.' };
-        }
-        const res = await vscode.commands.executeCommand(commandToRun, cmdArg);
-        return {
-          commandId: commandToRun,
-          message: `Triggered code review using '${commandToRun}'`,
-          result: res
-        };
-      }
-
-      // Fallback: If no AI review command found, open chat panel or show active document notification
-      const fallbackChat = 'workbench.action.chat.open';
-      if (availableCommands.has(fallbackChat)) {
-        const res = await vscode.commands.executeCommand(fallbackChat, { query: 'Review this file' });
-        return {
-          commandId: fallbackChat,
-          message: 'Opened Chat panel for code review',
-          result: res
-        };
-      }
-
-      // If active editor exists, notify
-      const editor = vscode.window.activeTextEditor;
-      const fileName = editor ? editor.document.fileName : 'No file open';
-      vscode.window.showInformationMessage(`[Aero Voice] Trigger Review received for: ${fileName}`);
-      return {
-        commandId: 'vscode.window.showInformationMessage',
-        message: `Review requested for ${fileName}`
-      };
+      return await runAntigravityAction(availableCommands, payload, { review: true });
     }
 
     case 'trigger_chat': {
-      // Prioritized list of chat commands
-      const candidateCommands = [
-        'antigravity.openChat',
-        'antigravity.focus',
-        'workbench.action.chat.open',
-        'workbench.action.quickChat.toggle'
-      ];
-
-      const commandToRun = candidateCommands.find(cmd => availableCommands.has(cmd));
-
-      if (commandToRun) {
-        log(`Opening chat via: ${commandToRun}`);
-        let cmdArg: any = undefined;
-        if (payload) {
-          cmdArg = typeof payload === 'string' ? { query: payload } : payload;
-        }
-        const res = await vscode.commands.executeCommand(commandToRun, cmdArg);
-        return {
-          commandId: commandToRun,
-          message: `Chat opened via '${commandToRun}'`,
-          result: res
-        };
-      }
-
-      vscode.window.showInformationMessage(`[Aero Voice] Chat triggered with prompt: ${payload || '(none)'}`);
-      return {
-        commandId: 'vscode.window.showInformationMessage',
-        message: 'Chat triggered'
-      };
+      return await runAntigravityAction(availableCommands, payload, { review: false });
     }
 
     // Additional common editor voice actions
@@ -407,10 +487,13 @@ async function executeAction(action: string, payload?: any, args?: any[]): Promi
     }
 
     default: {
-      // 3. Direct execution: If the action is already an exact registered VS Code command ID
+      // 3. Safe direct execution: allowlisted VS Code command prefixes / customActionMap only
       if (availableCommands.has(action)) {
-        log(`Executing exact VS Code command: ${action}`);
-        const cmdArgs = args ?? (payload !== undefined ? [payload] : []);
+        if (!isAllowedDirectCommand(action, customMap)) {
+          throw new Error(`Command '${action}' is not in the Aero Bridge allowlist. Configure it in 'aeroBridge.customActionMap' if needed.`);
+        }
+        log(`Executing allowlisted VS Code command: ${action}`);
+        const cmdArgs = Array.isArray(args) ? args : (payload !== undefined ? [payload] : []);
         const res = await vscode.commands.executeCommand(action, ...cmdArgs);
         return {
           commandId: action,
@@ -421,7 +504,7 @@ async function executeAction(action: string, payload?: any, args?: any[]): Promi
 
       // If action wasn't found
       throw new Error(
-        `Unknown action '${action}'. Configure it in 'aeroBridge.customActionMap' or send a valid VS Code command ID.`
+        `Unknown action '${action}'. Configure it in 'aeroBridge.customActionMap' or send an allowlisted VS Code command ID.`
       );
     }
   }
@@ -455,7 +538,7 @@ function updateStatusBar(status: 'running' | 'stopped' | 'starting' | 'error', e
   switch (status) {
     case 'running':
       statusBarItem.text = `$(radio-tower) Aero: ${currentPort}`;
-      statusBarItem.tooltip = `Aero Bridge: Active on ws://localhost:${currentPort}\nConnected clients: ${connectedClientsCount}\nClick to view options`;
+      statusBarItem.tooltip = `Aero Bridge: Active on ws://127.0.0.1:${currentPort}\nConnected clients: ${connectedClientsCount}\nClick to view options`;
       statusBarItem.backgroundColor = undefined;
       statusBarItem.show();
       break;
@@ -487,7 +570,7 @@ async function showStatusQuickPick() {
     {
       label: isRunning ? '$(stop) Stop Server' : '$(play) Start Server',
       description: isRunning ? `Stop server on port ${currentPort}` : `Start server on port ${currentPort}`,
-      detail: isRunning ? 'Stops listening for Aero voice commands' : 'Starts listening on ws://localhost:' + currentPort
+      detail: isRunning ? 'Stops listening for Aero voice commands' : 'Starts listening on ws://127.0.0.1:' + currentPort
     },
     {
       label: '$(sync) Restart Server',
@@ -507,7 +590,7 @@ async function showStatusQuickPick() {
   ];
 
   const selected = await vscode.window.showQuickPick(items, {
-    placeHolder: `Aero Bridge Status: ${isRunning ? `Active (ws://localhost:${currentPort}, ${connectedClientsCount} clients)` : 'Stopped'}`
+    placeHolder: `Aero Bridge Status: ${isRunning ? `Active (ws://127.0.0.1:${currentPort}, ${connectedClientsCount} clients)` : 'Stopped'}`
   });
 
   if (!selected) {

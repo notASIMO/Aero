@@ -65,10 +65,12 @@ def test_target_rect_presets():
     x_off, y_off, _, _, _ = main._target_rect(expand=False, hover=False)
     assert x_off >= 0 and y_off > y
 
-    # War room
+    # War room (fullscreen desktop work area)
+    wx, wy, ww, wh = main._get_work_area()
     x_w, y_w, w_w, h_w, r_w = main._target_rect(expand=True)
-    assert w_w == int(960 * k)
-    assert h_w == int(620 * k)
+    assert (x_w, y_w, w_w, h_w) == (wx, wy, ww, wh)
+    assert w_w >= int(960 * k) and h_w >= int(620 * k)
+    assert r_w == int(12 * k)
 
 
 def test_desired_opacity_states():
@@ -109,6 +111,7 @@ def test_js_api_surface():
         "activate_listening", "enter_standby", "submit_text", "save_key",
         "toggle_ghost", "set_opacity", "set_persona", "reset_chat",
         "move_island", "reset_position", "quick_action", "kill_aero",
+        "list_mic_devices", "set_mic_device", "focus_input",
     ):
         assert hasattr(api, method)
         assert callable(getattr(api, method))
@@ -125,6 +128,7 @@ def test_ui_html_dynamic_island_structure():
         'id="hov-cmd"', 'id="hov-grip"',
         'id="btn-play"', 'id="btn-prev"', 'id="btn-next"', 'id="hov-fill"',
         'id="war"', 'id="chat-feed"', 'id="jump-latest"', 'id="log"',
+        'id="pill-art-img"', 'id="hov-art-img"', '--song-c1', 'media-sync',
     ):
         assert el_id in content
 

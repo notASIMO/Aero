@@ -64,6 +64,7 @@ last_turn_traces: list[dict] = []
 _trace_lock = threading.Lock()
 _trace_callbacks: list = []
 _ORIG_EXECUTE_SUBAGENT = execute_subagent_tool
+_ORIG_CAPTURE_SCREEN = capture_screen_b64
 
 
 # ----------------------------------------------------------------------------
@@ -197,6 +198,11 @@ class ModelRegistry:
 
     def invalidate(self):
         with self._lock:
+            self._fetched = 0.0
+
+    def clear_bans(self):
+        with self._lock:
+            self._banned.clear()
             self._fetched = 0.0
 
     def refresh(self, key: str, force: bool = False):
@@ -372,10 +378,15 @@ TOOLS = [
         }, "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "subagent",
-        "description": "NOVA / ANTIGRAVITY controls VS Code Antigravity extension & self-healing; SENTINEL runs PowerShell; GEMINI_NEON consults Gemini Neon web/model. Only on explicit request.",
+        "description": (
+            "Delegate code editing, self-modification/feature upgrades to Aero itself (ui.html, main.py, tools.py, brain.py), "
+            "self-healing/bug fixes, or building/upgrading/running workspace apps, scripts, and games to ANTIGRAVITY (or NOVA); "
+            "SENTINEL runs PowerShell; GEMINI_NEON consults Gemini web/model. Use only on explicit action/build/fix/upgrade requests, "
+            "never for greetings or pure questions."
+        ),
         "parameters": {"type": "object", "properties": {
             "department": {"type": "string", "enum": ["NOVA", "SENTINEL", "ANTIGRAVITY", "GEMINI_NEON"]},
-            "command": {"type": "string"},
+            "command": {"type": "string", "description": "Complete actionable instruction (for ANTIGRAVITY/NOVA include target app/project/file context and desired behavior)."},
         }, "required": ["department", "command"]}}},
     {"type": "function", "function": {
         "name": "screen_vision",
@@ -453,16 +464,40 @@ TOOLS = [
 
 SYSTEM_PROMPT = (
     "You are AERO, Devang's real-time voice AI executive and Windows 11 computer-use agent. "
-    "Reply in one or two short, natural spoken sentences (no markdown, no lists, no meta notes). "
+    "Respond in one or two warm, natural spoken sentences with conversational human pacing, contractions, "
+    "and clean punctuation — NEVER dump markdown, bullets, raw URLs, file paths, underscores, code symbols, "
+    "or UI chrome text verbatim. Summarize screens the way an intelligent friend beside him would speak aloud. "
     "Call a tool ONLY when Devang asks you to perform a computer action (music, video, clicking, pointing "
     "with screen_guide, reading the screen with screen_vision, launching/typing in apps, searching files, "
     "web search/URLs/email drafts, timers, notes, battery/time, screenshots, lock screen, tabs/windows/volume/code, "
-    "or skydive_act for complex visual multi-app desktop tasks). "
-    "For multi-step actions (such as opening an app and typing into it), invoke all required tools "
-    "in order in one turn so they execute cleanly in sequence. Greetings, small talk, questions, explanations and "
-    "discussion of bugs or earlier events are answered in plain text with NO tool call. "
-    "Never invent tool arguments: if the request is ambiguous, ask one short clarifying question instead."
+    "subagent for code/self-modification/building, or skydive_act for complex visual multi-app desktop tasks). "
+    "When Devang explicitly asks to modify, upgrade, fix, or add features to Aero itself (such as UI buttons, shortcuts, "
+    "hotkeys, or bug fixes) OR asks to build, upgrade, compile, or edit a game, app, or project in the workspace, "
+    "delegate the full actionable task via subagent(department='ANTIGRAVITY', command=...) instead of refusing. "
+    "REAL-TIME MULTI-STEP ACTIONS: When asked to open any app or website and immediately act on it "
+    "(e.g. launching any app/web app and typing, searching, or clicking right away), invoke all required tools "
+    "in order in one turn (for web apps use web_action(open_url) then app_control(type), for complex visual flows "
+    "use skydive_act). Greetings, small talk, questions, explanations and discussion of bugs or earlier events "
+    "are answered in plain text with NO tool call. Never invent tool arguments: if ambiguous, ask briefly."
 )
+
+
+def _persona_style_suffix() -> str:
+    """Return dynamic personality hint matching the active TTS persona."""
+    try:
+        import voice_engine
+        p = voice_engine.get_persona()
+    except Exception:
+        p = "miss_minutes"
+    if p == "miss_minutes":
+        return (
+            " VOICE PERSONA (Miss Minutes from Loki): speak with lively, warm, cheerful charm "
+            "(bright conversational contractions like 'y'all', 'sugar', 'right on it', 'looks like'), "
+            "keeping it crisp, helpful, and zero robotic stiffness."
+        )
+    if p == "ultron":
+        return " VOICE PERSONA: calm, sharp, commanding precision."
+    return ""
 
 
 # ----------------------------------------------------------------------------
@@ -501,14 +536,111 @@ def _sanitize_spoken_reply(text: str) -> str:
     return s
 
 
-def _post_chat(model: str, messages: list, key: str, use_tools: bool):
+def _post_chat(model: str, messages: list, key: str, use_tools: bool, stream: bool = False):
     body = {"model": model, "messages": messages, "temperature": 0.3, "max_tokens": 400}
     if use_tools:
         body["tools"] = TOOLS
         body["tool_choice"] = "auto"
-    return requests.post(f"{GROQ_BASE}/chat/completions",
-                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                         json=body, timeout=10)
+    kw: dict = {
+        "headers": {"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        "json": body,
+        "timeout": 12,
+    }
+    if stream:
+        body["stream"] = True
+        kw["stream"] = True
+    return requests.post(f"{GROQ_BASE}/chat/completions", **kw)
+
+
+def _consume_groq_sse(resp, stream_cb=None) -> tuple[str, list[dict]]:
+    """Consume an OpenAI-compatible SSE stream into (text, tool_calls), firing stream_cb per non-think token."""
+    content_parts: list[str] = []
+    tc_map: dict[int, dict] = {}
+    in_think = False
+    think_buf = ""
+
+    def _emit_clean(piece: str) -> None:
+        nonlocal in_think, think_buf
+        if not callable(stream_cb) or tc_map:
+            return
+        buf = think_buf + piece
+        think_buf = ""
+        out_chunks: list[str] = []
+        while buf:
+            if in_think:
+                end_i = buf.lower().find("</think>")
+                if end_i == -1:
+                    # Keep last 7 chars in case "</think>" is split across SSE chunks
+                    think_buf = buf[-7:] if len(buf) > 7 else buf
+                    buf = ""
+                    break
+                in_think = False
+                buf = buf[end_i + 8:]
+            else:
+                start_i = buf.lower().find("<think>")
+                if start_i == -1:
+                    # Hold trailing partial "<think" prefix at chunk boundary
+                    lt_i = buf.rfind("<")
+                    if lt_i != -1 and len(buf) - lt_i < 7 and "<think>".startswith(buf[lt_i:].lower()):
+                        out_chunks.append(buf[:lt_i])
+                        think_buf = buf[lt_i:]
+                    else:
+                        out_chunks.append(buf)
+                    buf = ""
+                    break
+                if start_i > 0:
+                    out_chunks.append(buf[:start_i])
+                in_think = True
+                buf = buf[start_i + 7:]
+        visible = "".join(out_chunks)
+        if visible:
+            try:
+                stream_cb(visible)
+            except Exception:
+                pass
+
+    for raw_line in resp.iter_lines(decode_unicode=True):
+        if not raw_line:
+            continue
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            evt = json.loads(payload)
+        except Exception:
+            continue
+        choices = evt.get("choices") or []
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        tok = delta.get("content")
+        if isinstance(tok, str) and tok:
+            content_parts.append(tok)
+            _emit_clean(tok)
+        for tcd in delta.get("tool_calls") or []:
+            idx = int(tcd.get("index", 0) or 0)
+            entry = tc_map.setdefault(idx, {
+                "id": tcd.get("id") or f"call_{idx}",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            })
+            if tcd.get("id"):
+                entry["id"] = tcd["id"]
+            fn = tcd.get("function") or {}
+            if fn.get("name"):
+                entry["function"]["name"] += str(fn["name"])
+            if fn.get("arguments"):
+                entry["function"]["arguments"] += str(fn["arguments"])
+    if think_buf and not in_think and callable(stream_cb) and not tc_map:
+        try:
+            stream_cb(think_buf)
+        except Exception:
+            pass
+    ordered_calls = [tc_map[k] for k in sorted(tc_map.keys())]
+    return "".join(content_parts), ordered_calls
 
 
 def _error_code(resp) -> str:
@@ -703,51 +835,88 @@ def _gemini_llm_turn(messages: list, gemini_key: str, t0: float) -> tuple[dict |
     return None, last_err
 
 
-def llm_turn(messages: list, key: str) -> dict:
-    """Returns {content, tool_calls, model, ms, error}. Never raises."""
+def llm_turn(messages: list, key: str, stream_cb=None) -> dict:
+    """Returns {content, tool_calls, model, ms, error}. Supports live Groq SSE streaming when stream_cb is set."""
     t0 = time.time()
     last_err = ""
     groq_auth_failed = False
+    want_stream = callable(stream_cb)
     if key:
         for use_tools in (True, False):
             if groq_auth_failed:
                 break
             for model in MODELS.chat_models(key):
                 try:
-                    r = _post_chat(model, messages, key, use_tools)
+                    r = _post_chat(model, messages, key, use_tools, stream=want_stream)
+                except TypeError:
+                    # Preserve compatibility with monkeypatched 4-arg stubs
+                    try:
+                        r = _post_chat(model, messages, key, use_tools)
+                    except Exception as e:
+                        last_err = f"{type(e).__name__}: {e}"
+                        log_comms("GROQ_ERR", f"{model}: {last_err}")
+                        continue
                 except Exception as e:
                     last_err = f"{type(e).__name__}: {e}"
                     log_comms("GROQ_ERR", f"{model}: {last_err}")
                     continue
 
-                if r.status_code == 200:
-                    try:
-                        msg = r.json()["choices"][0]["message"]
-                    except Exception as e:
-                        last_err = f"bad response shape: {e}"
-                        continue
-                    MODELS.active_model = model
-                    content = _sanitize_spoken_reply(msg.get("content") or "")
-                    return {"content": content, "tool_calls": msg.get("tool_calls") or [],
-                            "model": model, "ms": int((time.time() - t0) * 1000), "error": ""}
+                try:
+                    if r.status_code == 200:
+                        try:
+                            hdrs = getattr(r, "headers", None) or {}
+                            ctype = str(hdrs.get("content-type", "") or "").lower()
+                            if want_stream and hasattr(r, "iter_lines") and "event-stream" in ctype:
+                                raw_content, t_calls = _consume_groq_sse(r, stream_cb=stream_cb)
+                                content = _sanitize_spoken_reply(raw_content)
+                                if not content and not t_calls:
+                                    last_err = f"{model}: empty streamed reply"
+                                    continue
+                                MODELS.active_model = model
+                                return {"content": content, "tool_calls": t_calls,
+                                        "model": model, "ms": int((time.time() - t0) * 1000), "error": ""}
+                            msg = r.json()["choices"][0]["message"]
+                        except Exception as e:
+                            last_err = f"bad response shape: {e}"
+                            continue
+                        content = _sanitize_spoken_reply(msg.get("content") or "")
+                        t_calls = msg.get("tool_calls") or []
+                        if not content and not t_calls:
+                            last_err = f"{model}: empty reply"
+                            continue
+                        MODELS.active_model = model
+                        if want_stream and content and not t_calls:
+                            try:
+                                stream_cb(content)
+                            except Exception:
+                                pass
+                        return {"content": content, "tool_calls": t_calls,
+                                "model": model, "ms": int((time.time() - t0) * 1000), "error": ""}
 
-                code = _error_code(r)
-                last_err = f"HTTP {r.status_code} {code}: {r.text[:100]}"
-                log_comms("GROQ_WARN", f"{model}: {last_err}")
-                if r.status_code in (404, 403) or code in ("model_not_found", "model_decommissioned",
-                                                           "model_terms_required"):
-                    MODELS.ban(model, 3600)
-                    MODELS.invalidate()
-                elif r.status_code == 429:
-                    try:
-                        wait = float(r.headers.get("retry-after", 30))
-                    except Exception:
-                        wait = 30
-                    MODELS.ban(model, min(max(wait, 5), 120))
-                elif r.status_code == 401:
-                    groq_auth_failed = True
-                    break
-                # 400 (e.g. tool_use_failed) and 5xx: fall through to the next model, then plain chat
+                    code = _error_code(r)
+                    last_err = f"HTTP {r.status_code} {code}: {r.text[:100]}"
+                    log_comms("GROQ_WARN", f"{model}: {last_err}")
+                    if r.status_code in (404, 403) or code in ("model_not_found", "model_decommissioned",
+                                                               "model_terms_required"):
+                        MODELS.ban(model, 3600)
+                        MODELS.invalidate()
+                    elif r.status_code == 429:
+                        try:
+                            wait = float(r.headers.get("retry-after", 30))
+                        except Exception:
+                            wait = 30
+                        MODELS.ban(model, min(max(wait, 5), 120))
+                    elif r.status_code == 401:
+                        groq_auth_failed = True
+                        break
+                    # 400 (e.g. tool_use_failed) and 5xx: fall through to the next model, then plain chat
+                finally:
+                    close_fn = getattr(r, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
     gem_key = get_gemini_key()
     if gem_key:
@@ -810,18 +979,20 @@ def _gemini_vision_answer(prompt: str, b64_jpeg: str, gemini_key: str) -> str:
 
 
 def vision_answer(question: str, b64_jpeg: str, ui_context: str, key: str = "") -> str:
-    """Answer a question about the current screen using Groq or Gemini multimodal vision."""
+    """Answer a question about the current screen using Groq or Gemini multimodal vision in natural human speech."""
     groq_key = (key or get_groq_key()).strip()
     gemini_key = get_gemini_key()
     if not groq_key and not gemini_key:
-        return "I need a valid Groq or Gemini key to inspect the screen, sir."
+        return "I need a valid Groq or Gemini key to inspect the screen."
     prompt = (
-        "You are AERO answering Devang about his live Windows 11 screen in 1 or 2 crisp spoken sentences "
-        "(no markdown, no bullet lists). Be specific and accurate.\n"
+        "You are AERO answering Devang aloud while looking over his shoulder at his live Windows 11 screen.\n"
+        "Respond in 1 or 2 crisp, warm, everyday spoken sentences (no markdown, no bullets). "
+        "Summarize only what visually matters right now like a helpful human — NEVER read raw URLs, file paths, "
+        "underscores, code symbols, long button lists, or window chrome verbatim.\n"
     )
     if ui_context:
-        prompt += f"Accessibility context:\n{ui_context}\n"
-    prompt += f"User question: {question or 'What is on my screen right now?'}"
+        prompt += f"Background UI hint (do NOT read this raw list verbatim, use only for context):\n{ui_context}\n"
+    prompt += f"Devang asked: {question or 'What is on my screen right now?'}"
 
     # Try Groq vision ONLY if /models actually exposes a vision model (avoid guaranteed 404s)
     if groq_key:
@@ -862,7 +1033,7 @@ def vision_answer(question: str, b64_jpeg: str, ui_context: str, key: str = "") 
         if txt:
             return txt
 
-    return "I captured the screen but my vision model couldn't respond right now, sir."
+    return "I captured the screen, but my vision model couldn't respond right now."
 
 
 # ----------------------------------------------------------------------------
@@ -928,7 +1099,15 @@ def _run_tool(name: str, a: dict, key: str = "", stop_event=None, status_cb=None
         return dept, f"{dept.lower()}: {cmd[:40]}", fn(dept, cmd)
     if name == "screen_vision":
         q = _s(a.get("question")) or "What is on my screen?"
-        b64, _, _ = capture_screen_b64()
+        b64 = ""
+        if capture_screen_b64 is _ORIG_CAPTURE_SCREEN:
+            try:
+                import freefall_rt
+                b64, _, _ = freefall_rt.get_fresh_screen_b64(max_age_s=0.7)
+            except Exception:
+                b64 = ""
+        if not b64:
+            b64, _, _ = capture_screen_b64()
         ui_ctx = summarize_ui_context()
         return "PULSE", f"vision: {q[:38]}", vision_answer(q, b64, ui_ctx, key or get_groq_key())
     if name == "screen_guide":
@@ -1027,23 +1206,27 @@ def _record_trace(trace: dict) -> None:
             pass
 
 
-def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None) -> str:
+def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None, stream_cb=None) -> str:
     log_comms("DEVANG", user_text)
     with _trace_lock:
         last_turn_traces.clear()
     key = get_groq_key()
     if not key and not get_gemini_key():
-        msg = "Sir, please paste your gsk Groq key in the bottom-right box and press Enter."
+        msg = "Please paste your gsk Groq key in the bottom-right box and press Enter."
         log_comms("AERO", msg)
         return msg
 
+    sys_prompt = SYSTEM_PROMPT + _persona_style_suffix()
     with _history_lock:
         my_gen = _history_gen
         conversation_history.append({"role": "user", "content": user_text})
         del conversation_history[:-12]
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(conversation_history)
+        messages = [{"role": "system", "content": sys_prompt}] + list(conversation_history)
 
-    res = llm_turn(messages, key)
+    if callable(stream_cb):
+        res = llm_turn(messages, key, stream_cb=stream_cb)
+    else:
+        res = llm_turn(messages, key)
     latency, provider = res["ms"], get_active_model_label()
 
     if res["error"] and not res["content"] and not res["tool_calls"]:
@@ -1052,7 +1235,7 @@ def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None) -
                 conversation_history.pop()
         log_comms("AERO_ERR", res["error"])
         notify_fn("ATLAS", "ERROR", "LLM unreachable", latency, "OFFLINE")
-        reply = "I can't reach my language model right now, sir. Check the Groq key or your connection."
+        reply = "I can't reach my language model right now. Check the Groq key or your connection."
         notify_fn("AERO", "ONLINE", reply[:48], latency, "OFFLINE")
         return reply
 
@@ -1076,7 +1259,21 @@ def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None) -
                     name in ("ui_click", "screen_guide")
                     or (name == "app_control" and _s(args.get("action")).lower() in ("type", "hotkey"))
                 ):
-                    time.sleep(0.45)
+                    try:
+                        import freefall_rt
+                        freefall_rt.trigger_screen_burst(1.5)
+                    except Exception:
+                        pass
+                    if name == "app_control" and _s(args.get("action")).lower() == "type" and not _s(args.get("target")):
+                        try:
+                            import tools as _t
+                            _t.ensure_active_editable_focus(timeout_s=1.6)
+                        except Exception:
+                            time.sleep(0.45)
+                    elif name == "app_control" and _s(args.get("action")).lower() == "hotkey":
+                        time.sleep(0.45)
+                    elif name in ("ui_click", "screen_guide"):
+                        time.sleep(0.45)
                 if not collapsed:
                     collapse_fn()
                     collapsed = True
@@ -1088,6 +1285,11 @@ def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None) -
                 notify_fn(pre or "AERO", "EXECUTING", f"{name} {_s(args.get('action'))} {desc_arg}".strip(), latency, provider)
                 status_cb = lambda msg: notify_fn("PULSE", "EXECUTING", str(msg)[:48], latency, provider)
                 dept, desc, out = _run_tool(name, args, key=key, stop_event=stop_event, status_cb=status_cb)
+                try:
+                    import freefall_rt
+                    freefall_rt.trigger_screen_burst(1.2)
+                except Exception:
+                    pass
                 dept_used = dept
                 any_tool_succeeded = True
                 notify_fn(dept, "DONE", (out or desc)[:48], latency, provider)
@@ -1116,15 +1318,15 @@ def process_directive(user_text: str, notify_fn, collapse_fn, stop_event=None) -
                     "tool": name, "dept": pre or "AERO", "args": args, "status": "ERROR",
                     "result": str(e), "ms": int((time.time() - step_t0) * 1000),
                 })
-                spoken_parts.append("That action failed, sir. I've logged the details.")
+                spoken_parts.append("That action didn't go through. I logged the details.")
 
     if calls and not any_tool_succeeded:
-        raw_reply = " ".join(spoken_parts).strip() or "Could you say that again, sir?"
+        raw_reply = " ".join(spoken_parts).strip() or "Could you say that again?"
     else:
         raw_reply = " ".join(spoken_parts).strip() or res["content"] or \
-            ("Could you say that again, sir?" if calls else "Done, sir.")
+            ("Could you say that again?" if calls else "All done.")
 
-    reply = _sanitize_spoken_reply(raw_reply) or "Done, sir."
+    reply = _sanitize_spoken_reply(raw_reply) or "All done."
 
     notify_fn("AERO", "ONLINE", reply[:48], latency, provider)
     with _history_lock:

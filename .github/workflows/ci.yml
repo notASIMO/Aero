@@ -34,7 +34,7 @@ jobs:
 
       - name: Syntax and static checks
         run: |
-          python -m py_compile brain.py computer_use.py voice_engine.py tools.py main.py overlay.py core/mcp_bridge.py core/unified_agents.py core/server_app.py
+          python -m py_compile brain.py computer_use.py freefall_rt.py voice_engine.py tools.py main.py overlay.py core/mcp_bridge.py core/unified_agents.py core/server_app.py
           node --check extensions/aero-bridge/extension.js
 
       - name: Run pytest suite

@@ -8,7 +8,7 @@ Voice pipeline (low latency, no prompt echo)
   The mic loop keeps running while Aero speaks, so speaking over it (barge-in) stops TTS instantly.
 
 Hotkeys (global, registered with RegisterHotKey, polling fallback):
-  Alt+A  live listening     Alt+S  standby     Alt+Q  hard kill (mic released)
+  Alt+A  live listening     Alt+T  focus quick type     Alt+S  standby     Alt+G  ghost     Alt+Q  hard kill (mic released)
 """
 import os
 import re
@@ -20,6 +20,7 @@ import time
 import wave
 import array
 import base64
+import colorsys
 import queue
 import socket
 import signal
@@ -57,6 +58,7 @@ from brain import (process_directive, get_groq_key, save_groq_key, log_comms,
                    reset_conversation, MODELS, GEMINI_BASE)
 from tools import (get_active_timers, register_timer_callback, com_thread_scope,
                    arrange_windows, execute_antigravity_tool, execute_gemini_neon_tool)
+import freefall_rt
 import voice_engine
 
 WINDOW_TITLE = "AeroOS_v8_GlassDeck"
@@ -77,10 +79,11 @@ STATE = {
     "win": None, "hwnd": None, "expanded": False, "hovering": False,
     "listening": False, "speaking": False,
     "interrupt": threading.Event(), "mode": "STANDBY", "level": 0.0, "mic_ok": True,
+    "mic_index": None, "mic_device": "",
     "started": time.time(), "route": "idle", "route_ok": False,
     "pill_text": "STANDBY  //  SAY 'HEY AERO' OR ALT+A",
     "status_title": "STANDBY // ALT+A OR SAY 'HEY AERO'",
-    "subtitle": "Alt+A live | Alt+S standby | Alt+G ghost | Alt+Q quit",
+    "subtitle": "Alt+A live | Alt+T type | Alt+S standby | Alt+G ghost | Alt+Q quit",
     "heard_text": "",
     "reply_text": "",
     "reply_hold_until": 0.0,
@@ -94,13 +97,21 @@ STATE = {
     "_ui_seq": 0,
     "toast": {"title": "", "subtitle": "", "kind": "DONE", "until": 0.0},
     "latency_ms": 0,
-    "logs": ["[SYSTEM] Aero Glass Deck online. Alt+A live | Alt+S standby | Alt+G ghost | Alt+Q quit."],
+    "logs": ["[SYSTEM] Aero Galaxy HUD online. Alt+A live | Alt+T type | Alt+S standby | Alt+G ghost | Alt+Q quit."],
     "agents": {k: {"status": "STANDBY" if k == "AERO" else "IDLE", "task": v, "runs": 0, "last_ms": 0, "ts": 0.0}
                for k, v in AGENT_ROLES.items()},
-    "media": {"active": False, "playing": False, "title": "", "artist": "", "album": "", "position": 0.0, "duration": 0.0},
+    "media": {
+        "active": False, "playing": False, "title": "", "artist": "", "album": "",
+        "position": 0.0, "duration": 0.0, "thumbnail": "", "c1": "", "c2": "",
+    },
 }
 UTT_Q: "queue.Queue[tuple[str, object]]" = queue.Queue(maxsize=3)
 LAST_SPOKEN = {"text": "", "end": 0.0}
+_MEDIA_ART_CACHE: dict[tuple[str, str, str], dict] = {}
+_media_cache_lock = threading.Lock()
+_MEDIA_THUMB_FAIL_UNTIL: dict[tuple[str, str, str], float] = {}
+_MIC_CACHE_LOCK = threading.Lock()
+_MIC_CACHE: dict = {"devs": [], "ts": 0.0}
 _ui_lock = threading.RLock()
 _geo_lock = threading.RLock()
 _tts_lock = threading.Lock()
@@ -114,6 +125,31 @@ _last_applied_alpha: int | None = None
 _last_applied_alpha_hwnd: int = 0
 _lock_sock = None
 ENGINE = None
+
+
+_WIN_GDI32 = None
+_WIN_USER32 = None
+if IS_WIN:
+    try:
+        _WIN_USER32 = ctypes.WinDLL("user32", use_last_error=True)
+        _WIN_USER32.GetDC.argtypes = [wintypes.HWND]
+        _WIN_USER32.GetDC.restype = wintypes.HDC
+        _WIN_USER32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        _WIN_USER32.ReleaseDC.restype = ctypes.c_int
+        _WIN_USER32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
+        _WIN_USER32.SetWindowRgn.restype = ctypes.c_int
+        _WIN_GDI32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        _WIN_GDI32.GetDeviceCaps.argtypes = [wintypes.HDC, ctypes.c_int]
+        _WIN_GDI32.GetDeviceCaps.restype = ctypes.c_int
+        _WIN_GDI32.CreateRoundRectRgn.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int
+        ]
+        _WIN_GDI32.CreateRoundRectRgn.restype = wintypes.HRGN
+        _WIN_GDI32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        _WIN_GDI32.DeleteObject.restype = wintypes.BOOL
+    except Exception:
+        _WIN_GDI32 = None
+        _WIN_USER32 = None
 
 
 def _interrupt_tts():
@@ -275,13 +311,13 @@ def find_process_hwnd() -> int:
 
 def get_dpi_scale() -> float:
     try:
-        u = ctypes.windll.user32
+        u = _WIN_USER32 or ctypes.windll.user32
         if hasattr(u, "GetDpiForSystem"):
             dpi = u.GetDpiForSystem()
             if dpi:
                 return max(1.0, dpi / 96.0)
         hdc = u.GetDC(0)
-        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)
+        dpi = (_WIN_GDI32 or ctypes.windll.gdi32).GetDeviceCaps(hdc, 88)
         u.ReleaseDC(0, hdc)
         return max(1.0, dpi / 96.0)
     except Exception:
@@ -375,13 +411,56 @@ def set_ghost_mode(enabled: bool | None = None):
     )
 
 
+def _get_work_area() -> tuple[int, int, int, int]:
+    """Return the primary monitor desktop work area (excluding Windows taskbar)."""
+    u = ctypes.windll.user32
+    sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+    try:
+        rc = wintypes.RECT()
+        if u.SystemParametersInfoW(0x0030, 0, ctypes.byref(rc), 0):
+            ww, wh = int(rc.right - rc.left), int(rc.bottom - rc.top)
+            if ww > 200 and wh > 200:
+                return int(rc.left), int(rc.top), ww, wh
+    except Exception:
+        pass
+    return 0, 0, sw, sh
+
+
+def _bring_window_to_front(hwnd: int):
+    """Reliably bring the Aero window to foreground even when triggered via global hotkey."""
+    if not hwnd or not IS_WIN:
+        return
+    u = ctypes.windll.user32
+    try:
+        fg = u.GetForegroundWindow()
+        if fg == hwnd and not u.IsIconic(hwnd):
+            return
+        fg_tid = u.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = ctypes.windll.kernel32.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(u.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            if u.IsIconic(hwnd):
+                u.ShowWindow(hwnd, 9)  # SW_RESTORE
+            else:
+                u.ShowWindow(hwnd, 5)
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                u.AttachThreadInput(cur_tid, fg_tid, False)
+    except Exception:
+        pass
+
+
 def _target_rect(expand: bool = False, hover: bool = False, has_media: bool = False, listening: bool = False, has_toast: bool = False):
     u = ctypes.windll.user32
     sw, sh, k = u.GetSystemMetrics(0), u.GetSystemMetrics(1), get_dpi_scale()
     if expand:
-        # Full War Room Glass Deck (centered)
-        w, h = int(960 * k), int(620 * k)
-        return (sw - w) // 2, (sh - h) // 2, w, h, int(24 * k)
+        # Fullscreen Galaxy War Room HUD spanning desktop work area (never covers taskbar)
+        wx, wy, ww, wh = _get_work_area()
+        return wx, wy, ww, wh, int(12 * k)
     if hover:
         # Apple Dynamic Island Expanded Dropdown Card
         w, h = int(420 * k), int(164 * k)
@@ -390,6 +469,10 @@ def _target_rect(expand: bool = False, hover: bool = False, has_media: bool = Fa
         # Compact pill + anchored DONE / TIMER dropdown toast card
         w, h = int(380 * k), int(72 * k)
         r = int(20 * k)
+    elif listening and has_media:
+        # Dynamic Island Live Listening + Active Track Pill
+        w, h = int(380 * k), int(38 * k)
+        r = h // 2
     elif listening:
         # Dynamic Island Live Listening Pill (emerald with voice waves)
         w, h = int(340 * k), int(38 * k)
@@ -414,8 +497,9 @@ def _target_rect(expand: bool = False, hover: bool = False, has_media: bool = Fa
 
 
 def _apply_rect(hwnd, x, y, w, h, r, dwm_round: bool = False):
-    u = ctypes.windll.user32
-    u.MoveWindow(hwnd, int(x), int(y), int(w), int(h), True)
+    u = _WIN_USER32 or ctypes.windll.user32
+    g = _WIN_GDI32 or ctypes.windll.gdi32
+    ctypes.windll.user32.MoveWindow(hwnd, int(x), int(y), int(w), int(h), True)
     if dwm_round:
         u.SetWindowRgn(hwnd, 0, True)
         try:
@@ -427,9 +511,9 @@ def _apply_rect(hwnd, x, y, w, h, r, dwm_round: bool = False):
             ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(ctypes.c_int(1)), 4)
         except Exception:
             pass
-        rgn = ctypes.windll.gdi32.CreateRoundRectRgn(0, 0, int(w) + 1, int(h) + 1, int(r) * 2, int(r) * 2)
+        rgn = g.CreateRoundRectRgn(0, 0, int(w) + 1, int(h) + 1, int(r) * 2, int(r) * 2)
         if rgn and not u.SetWindowRgn(hwnd, rgn, True):
-            ctypes.windll.gdi32.DeleteObject(rgn)
+            g.DeleteObject(rgn)
 
 
 def _toast_active(now: float | None = None) -> bool:
@@ -439,15 +523,23 @@ def _toast_active(now: float | None = None) -> bool:
 
 
 def desired_opacity() -> float:
-    if STATE.get("ghost") and not STATE["expanded"]:
+    with _ui_lock:
+        ghost = bool(STATE.get("ghost"))
+        expanded = bool(STATE["expanded"])
+        hovering = bool(STATE.get("hovering"))
+        listening = bool(STATE["listening"])
+        mode = STATE["mode"]
+        war_op = float(STATE.get("war_opacity", 0.88))
+        pill_op = float(STATE.get("opacity", 0.74))
+    if ghost and not expanded:
         return 0.48
-    if STATE["expanded"]:
-        return max(0.35, min(0.98, float(STATE.get("war_opacity", 0.88))))
-    if STATE.get("hovering"):
+    if expanded:
+        return max(0.35, min(0.98, war_op))
+    if hovering:
         return 0.90
-    if STATE["listening"] or STATE["mode"] != "STANDBY" or _toast_active():
+    if listening or mode != "STANDBY" or _toast_active():
         return 0.84
-    return max(0.35, min(0.95, float(STATE.get("opacity", 0.74))))
+    return max(0.35, min(0.95, pill_op))
 
 
 def apply_win32_geometry(expand: bool = False, hover: bool = False, animate: bool = True):
@@ -530,7 +622,10 @@ def push_ui():
         agents_out = {k: {"status": v["status"], "task": v["task"], "runs": v["runs"], "last_ms": v["last_ms"]}
                       for k, v in STATE["agents"].items()}
         logs_out = list(STATE["logs"][-40:])
-        media_out = dict(STATE.get("media") or {"active": False, "playing": False, "title": "", "artist": "", "album": "", "position": 0.0, "duration": 0.0})
+        media_out = dict(STATE.get("media") or {
+            "active": False, "playing": False, "title": "", "artist": "", "album": "",
+            "position": 0.0, "duration": 0.0, "thumbnail": "", "c1": "", "c2": "",
+        })
         payload = json.dumps({
             "expanded": STATE["expanded"], "hovering": STATE.get("hovering", False),
             "listening": bool(STATE.get("listening", False)),
@@ -550,16 +645,17 @@ def push_ui():
             "toast": toast_out,
             "timers": timers_out,
             "provider": provider_lbl,
-            "latency_ms": STATE["latency_ms"], "route": STATE["route"], "mic_ok": STATE["mic_ok"],
+            "latency_ms": STATE["latency_ms"], "route": STATE["route"],
+            "mic_ok": STATE["mic_ok"], "mic_device": STATE.get("mic_device", ""),
             "uptime": int(now - STATE["started"]),
             "agents": agents_out,
             "logs": logs_out,
             "media": media_out,
         })
-        try:
-            win.evaluate_js(f"window.syncStateFromPython&&window.syncStateFromPython({payload});")
-        except Exception:
-            pass
+    try:
+        win.evaluate_js(f"window.syncStateFromPython&&window.syncStateFromPython({payload});")
+    except Exception:
+        pass
 
 
 def add_log(tag: str, msg: str):
@@ -619,7 +715,9 @@ def _on_timer_complete(label: str, secs: int):
     add_log("TIMER", f"Finished: {label} ({secs}s)")
     show_toast("TIMER DONE", f"{label} completed", "TIMER", 4.8)
     threading.Thread(target=play_ui_chime, args=(True,), daemon=True).start()
-    threading.Thread(target=speak_sync, args=(f"Sir, your {label} timer is complete.", True), daemon=True).start()
+    is_mm = (voice_engine.get_persona() == "miss_minutes")
+    msg = f"Sugar, your {label} timer is up." if is_mm else f"Sir, your {label} timer is complete."
+    threading.Thread(target=speak_sync, args=(msg, True), daemon=True).start()
 
 
 def update_agent_cb(dept: str, status: str, task: str, latency_ms: int = 0, provider: str = ""):
@@ -663,23 +761,27 @@ def set_mode(mode: str, title: str = "", subtitle: str = "", pill: str = ""):
 
 
 def switch_to_standby():
-    _interrupt_tts()
-    STATE["listening"] = False
-    STATE["heard_text"] = ""
-    STATE["reply_text"] = ""
-    STATE["reply_hold_until"] = 0.0
+    with _toggle_lock:
+        _interrupt_tts()
+        STATE["listening"] = False
+        STATE["heard_text"] = ""
+        STATE["reply_text"] = ""
+        STATE["reply_hold_until"] = 0.0
     with _held_lock:
         if _HELD_UTT["timer"]:
             _HELD_UTT["timer"].cancel()
         _HELD_UTT["text"] = ""
         _HELD_UTT["timer"] = None
+    try:
+        freefall_rt.set_screen_capture_active(False)
+    except Exception:
+        pass
     set_agent("AERO", "STANDBY", "Wake-word passive mode")
     add_log("SYSTEM", "Standby (Alt+S).")
     set_mode("STANDBY", "STANDBY // SAY 'HEY AERO' OR ALT+A", "Listening passively for the wake word",
              "STANDBY  //  SAY 'HEY AERO' OR ALT+A")
     threading.Thread(target=play_ui_chime, args=(False,), daemon=True).start()
     apply_win32_geometry(False)
-    STATE["expanded"] = False
 
 
 _last_deck_toggle = 0.0
@@ -701,32 +803,35 @@ def cleanup_stale_audio():
 
 def toggle_deck():
     global _last_deck_toggle
-    now = time.time()
-    if now - _last_deck_toggle < 0.35:
-        return
-    _last_deck_toggle = now
-    new_expand = not STATE["expanded"]
+    with _toggle_lock:
+        now = time.time()
+        if now - _last_deck_toggle < 0.35:
+            return
+        _last_deck_toggle = now
+        new_expand = not STATE["expanded"]
     apply_win32_geometry(expand=new_expand)
     if new_expand:
         hwnd = find_process_hwnd()
-        if hwnd:
-            try:
-                ctypes.windll.user32.ShowWindow(hwnd, 5)
-                ctypes.windll.user32.BringWindowToTop(hwnd)
-                ctypes.windll.user32.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
+        _bring_window_to_front(hwnd)
 
 
 def switch_to_live_listen(expand: bool = False):
     global _last_live_trigger
-    now = time.time()
-    if now - _last_live_trigger < 0.35 and STATE["listening"] and STATE["expanded"] == bool(expand):
-        return
-    _last_live_trigger = now
-    _interrupt_tts()                  # barge-in over any speech
-    STATE["listening"] = True
-    STATE["heard_text"] = ""
+    with _toggle_lock:
+        now = time.time()
+        if now - _last_live_trigger < 0.35 and STATE["listening"] and STATE["expanded"] == bool(expand):
+            return
+        _last_live_trigger = now
+        _interrupt_tts()                  # barge-in over any speech
+        STATE["listening"] = True
+        STATE["heard_text"] = ""
+        STATE["reply_text"] = ""
+        STATE["reply_hold_until"] = 0.0
+    try:
+        freefall_rt.set_screen_capture_active(True)
+        freefall_rt.trigger_screen_burst(1.5)
+    except Exception:
+        pass
     set_agent("AERO", "LISTENING", "Live continuous conversation")
     add_log("SYSTEM", "Live listening (Alt+A).")
     set_mode("LISTENING", "LIVE // SPEAK FREELY", "Hands-free. Alt+S or 'go to standby' to stop",
@@ -735,6 +840,8 @@ def switch_to_live_listen(expand: bool = False):
     apply_win32_geometry(expand=bool(expand))
     hwnd = find_process_hwnd()
     if hwnd:
+        if expand:
+            _bring_window_to_front(hwnd)
         try:
             ctypes.windll.user32.ShowWindow(hwnd, 8)  # SW_SHOWNA keeps user's target app focused
             ctypes.windll.user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013)
@@ -812,14 +919,20 @@ def speak_sync(text: str, priority: bool = False, traces=None, model: str = "", 
             return True
         return False
 
+    is_stale_turn = lambda: (not priority) and (cancel_seq is not None and cancel_seq != _tts_cancel_seq)
+
     if _cancelled_before_start():
         _append_chat("assistant", display_text, source="voice", model=used_model, ms=used_ms, traces=traces)
-        STATE["reply_text"] = clean
-        STATE["reply_hold_until"] = time.time() + 6.5
-        if STATE["mode"] in ("THINKING", "ACTING"):
-            set_mode("LISTENING" if STATE["listening"] else "STANDBY")
-        else:
-            push_ui()
+        if not is_stale_turn():
+            with _ui_lock:
+                STATE["reply_text"] = clean
+                STATE["reply_hold_until"] = time.time() + 6.5
+                cur_mode = STATE["mode"]
+                is_list = STATE["listening"]
+            if cur_mode in ("THINKING", "ACTING"):
+                set_mode("LISTENING" if is_list else "STANDBY")
+            else:
+                push_ui()
         return
 
     with _tts_lock:
@@ -827,16 +940,21 @@ def speak_sync(text: str, priority: bool = False, traces=None, model: str = "", 
             STATE["interrupt"].clear()
         elif _cancelled_before_start():
             _append_chat("assistant", display_text, source="voice", model=used_model, ms=used_ms, traces=traces)
-            STATE["reply_text"] = clean
-            STATE["reply_hold_until"] = time.time() + 6.5
-            if STATE["mode"] in ("THINKING", "ACTING"):
-                set_mode("LISTENING" if STATE["listening"] else "STANDBY")
-            else:
-                push_ui()
+            if not is_stale_turn():
+                with _ui_lock:
+                    STATE["reply_text"] = clean
+                    STATE["reply_hold_until"] = time.time() + 6.5
+                    cur_mode = STATE["mode"]
+                    is_list = STATE["listening"]
+                if cur_mode in ("THINKING", "ACTING"):
+                    set_mode("LISTENING" if is_list else "STANDBY")
+                else:
+                    push_ui()
             return
 
-        STATE["reply_text"] = clean
-        STATE["reply_hold_until"] = time.time() + 6.5
+        with _ui_lock:
+            STATE["reply_text"] = clean
+            STATE["reply_hold_until"] = time.time() + 6.5
 
         started_lock = threading.Lock()
         flags = {"started": False, "chat_logged": False}
@@ -853,9 +971,10 @@ def speak_sync(text: str, priority: bool = False, traces=None, model: str = "", 
                 if flags["started"]:
                     return
                 flags["started"] = True
-            STATE["speaking"] = True
-            STATE["reply_text"] = clean
-            STATE["reply_hold_until"] = time.time() + 6.5
+            with _ui_lock:
+                STATE["speaking"] = True
+                STATE["reply_text"] = clean
+                STATE["reply_hold_until"] = time.time() + 6.5
             _ensure_chat_logged()
             set_agent("AERO", "SPEAKING", clean)
             add_log("AERO", clean)
@@ -885,24 +1004,29 @@ def speak_sync(text: str, priority: bool = False, traces=None, model: str = "", 
             if not flags["started"]:
                 add_log("AERO", clean)
             _ensure_chat_logged()
-            STATE["speaking"] = False
-            STATE["heard_text"] = ""
-            STATE["reply_text"] = clean
-            STATE["reply_hold_until"] = time.time() + 6.5
-            if flags["started"]:
-                with _ui_lock:
+            with _ui_lock:
+                STATE["speaking"] = False
+                stale_now = is_stale_turn()
+                if not stale_now:
+                    STATE["heard_text"] = ""
+                    STATE["reply_text"] = clean
+                    STATE["reply_hold_until"] = time.time() + 6.5
+                if flags["started"]:
                     LAST_SPOKEN.update(text=clean, end=time.time())
-                if ENGINE:
-                    ENGINE.mute_until = time.time() + 0.8       # ignore the speaker tail
-            if STATE.get("mode") == "SPEAKING":
-                if STATE["listening"]:
-                    set_agent("AERO", "LISTENING", "Live continuous conversation")
-                    set_mode("LISTENING", "LIVE // SPEAK FREELY", "", "LIVE  //  SPEAK FREELY")
+                cur_mode = STATE.get("mode")
+                is_list = STATE["listening"]
+            if flags["started"] and ENGINE:
+                ENGINE.mute_until = time.time() + 0.8       # ignore the speaker tail
+            if not stale_now:
+                if cur_mode == "SPEAKING":
+                    if is_list:
+                        set_agent("AERO", "LISTENING", "Live continuous conversation")
+                        set_mode("LISTENING", "LIVE // SPEAK FREELY", "", "LIVE  //  SPEAK FREELY")
+                    else:
+                        set_agent("AERO", "STANDBY", "Wake-word passive mode")
+                        set_mode("STANDBY", "STANDBY // SAY 'HEY AERO' OR ALT+A", "", "STANDBY  //  SAY 'HEY AERO' OR ALT+A")
                 else:
-                    set_agent("AERO", "STANDBY", "Wake-word passive mode")
-                    set_mode("STANDBY", "STANDBY // SAY 'HEY AERO' OR ALT+A", "", "STANDBY  //  SAY 'HEY AERO' OR ALT+A")
-            else:
-                push_ui()
+                    push_ui()
 
 
 def _rm(path: str):
@@ -923,9 +1047,11 @@ def execute_turn(heard: str, source: str = "voice"):
     if low in _STOP_WORDS:
         _interrupt_tts()
         return
+    _interrupt_tts()
+    is_mm = (voice_engine.get_persona() == "miss_minutes")
     if any(k in low for k in ("go to standby", "enter standby", "standby mode", "go to sleep", "stop listening")) or low == "standby":
         _append_chat("user", heard, source=source)
-        speak_sync("Standing by, sir.", priority=True)
+        speak_sync("Alrighty then, going on standby, sugar." if is_mm else "Standing by, sir.", priority=True)
         switch_to_standby()
         return
     COLLAPSE_TRIGGERS = (
@@ -934,46 +1060,70 @@ def execute_turn(heard: str, source: str = "voice"):
         "minimize deck", "collapse deck", "close deck",
         "minimize the deck", "collapse the deck", "close the deck",
         "island mode", "back to island", "go to island", "switch to island",
-        "open island", "collapse aero", "island",
+        "open island", "collapse aero",
     )
     EXPAND_TRIGGERS = (
         "expand war room", "open war room", "show war room", "expand aero", "open glass deck",
         "expand deck", "open deck", "show deck", "expand the deck", "open the deck", "show the deck",
         "expand yourself", "expand dynamic island",
-        "tech button", "deck button", "show warroom", "open warroom", "expand warroom",
+        "show warroom", "open warroom", "expand warroom",
     )
-    if any(k in low for k in COLLAPSE_TRIGGERS):
+    if low in ("island", "minimize", "collapse") or any(k in low for k in COLLAPSE_TRIGGERS):
         _append_chat("user", heard, source=source)
         apply_win32_geometry(False)
         push_ui()
-        speak_sync("Back to the island, sir.", priority=True)
+        speak_sync("Popping right back into the island." if is_mm else "Back to the island, sir.", priority=True)
         return
     if any(k in low for k in EXPAND_TRIGGERS):
         _append_chat("user", heard, source=source)
         apply_win32_geometry(True)
         push_ui()
-        speak_sync("War room expanded, sir.", priority=True)
+        speak_sync("Galaxy war room is wide open for you!" if is_mm else "War room expanded, sir.", priority=True)
         return
     if any(k in low for k in ("shutdown aero", "shut down aero", "kill aero", "terminate aero")):
         _append_chat("user", heard, source=source)
-        speak_sync("Powering down, sir.", priority=True)
+        speak_sync("See y'all next time!" if is_mm else "Powering down, sir.", priority=True)
         hard_kill_aero()
 
     with _tts_cancel_lock:
         STATE["interrupt"].clear()
         turn_seq = _tts_cancel_seq
 
-    STATE["route"] = "idle"
-    STATE["route_ok"] = False
-    STATE["heard_text"] = heard[:120]
-    STATE["reply_text"] = ""
-    STATE["reply_hold_until"] = time.time() + 6.5
+    with _ui_lock:
+        STATE["route"] = "idle"
+        STATE["route_ok"] = False
+        STATE["heard_text"] = heard[:120]
+        STATE["reply_text"] = ""
+        STATE["reply_hold_until"] = time.time() + 6.5
     _append_chat("user", heard, source=source)
     set_agent("AERO", "THINKING", heard)
     add_log("DEVANG", heard)
     set_mode("THINKING", "ANALYZING...", f'You: "{heard}"', f'"{heard[:32]}"')
+
+    stream_buf: list[str] = []
+    last_push_t = 0.0
+
+    def _on_stream_tok(tok: str):
+        nonlocal last_push_t
+        stream_buf.append(tok)
+        now_t = time.time()
+        if now_t - last_push_t >= 0.08:
+            last_push_t = now_t
+            with _ui_lock:
+                if turn_seq != _tts_cancel_seq:
+                    return
+                STATE["reply_text"] = "".join(stream_buf)[-220:]
+                STATE["reply_hold_until"] = now_t + 6.5
+            push_ui()
+
     try:
-        if "stop_event" in inspect.signature(process_directive).parameters:
+        sig_params = inspect.signature(process_directive).parameters
+        if "stream_cb" in sig_params and "stop_event" in sig_params:
+            reply = process_directive(
+                heard, update_agent_cb, collapse_for_action_cb,
+                stop_event=STATE["interrupt"], stream_cb=_on_stream_tok,
+            )
+        elif "stop_event" in sig_params:
             reply = process_directive(heard, update_agent_cb, collapse_for_action_cb, stop_event=STATE["interrupt"])
         else:
             reply = process_directive(heard, update_agent_cb, collapse_for_action_cb)
@@ -987,7 +1137,24 @@ def execute_turn(heard: str, source: str = "voice"):
     used_model = (MODELS.active_model or get_active_model_label()) if hasattr(MODELS, "active_model") else get_active_model_label()
     if STATE.get("route_ok"):
         show_toast("DONE", reply[:68], "DONE", 3.2)
-    speak_sync(reply, traces=traces, model=used_model, latency_ms=STATE.get("latency_ms", 0), cancel_seq=turn_seq)
+
+    # Non-blocking async speech in live runtime so consecutive commands ("open X", "now type hello") execute in real time
+    if "pytest" not in sys.modules:
+        threading.Thread(
+            target=speak_sync,
+            args=(reply,),
+            kwargs={"traces": traces, "model": used_model, "latency_ms": STATE.get("latency_ms", 0), "cancel_seq": turn_seq},
+            daemon=True,
+            name="aero-speak-async",
+        ).start()
+        with _ui_lock:
+            still_current = (turn_seq == _tts_cancel_seq)
+            cur_mode = STATE["mode"]
+            is_list = STATE["listening"]
+        if still_current and cur_mode in ("THINKING", "ACTING"):
+            set_mode("LISTENING" if is_list else "STANDBY")
+    else:
+        speak_sync(reply, traces=traces, model=used_model, latency_ms=STATE.get("latency_ms", 0), cancel_seq=turn_seq)
 
 
 # ----------------------------------------------------------------------------
@@ -995,8 +1162,17 @@ def execute_turn(heard: str, source: str = "voice"):
 # ----------------------------------------------------------------------------
 _HALLUCINATIONS = {
     "you", "thank you", "thanks", "thanks for watching", "thank you for watching", "bye", "bye bye",
-    "okay", "ok", "um", "uh", "hmm", "mm", "mhm", "so", "the", "i", "oh",
+    "okay", "ok", "um", "uh", "hmm", "mm", "mhm", "so", "the", "i", "oh", "ah", "eh", "huh",
     "subtitles by the amaraorg community", "blank audio", "music", "silence",
+}
+_SOFT_HALLUCINATIONS = {
+    "amen", "good morning", "good night", "good afternoon", "good evening",
+    "it's a very good day", "its a very good day", "have a nice day",
+    "have a great day", "see you next time", "see you later", "good luck",
+    "good job", "i'm sorry", "im sorry", "sorry", "thank you very much",
+    "thanks a lot", "please subscribe", "subscribe", "like and subscribe",
+    "peace", "god bless", "god bless you", "hallelujah", "hello", "hi",
+    "what", "well", "so cool",
 }
 
 
@@ -1010,19 +1186,32 @@ _ECHO_STOPWORDS = {
 }
 
 
+_BAD_SCRIPT_RE = re.compile(
+    r"[ðþÐÞ\u0400-\u052F\u0600-\u06FF\u0900-\u097F\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]"
+)
+
+
 def is_hallucination(text: str, segments=None) -> bool:
+    if _BAD_SCRIPT_RE.search(str(text or "")):
+        return True                                    # non-Latin script / Icelandic Whisper phantom when expecting English
     n = _norm(text)
     if not n:
         return True
     if n in _STOP_WORDS:
         return False
-    if n in _HALLUCINATIONS:
+    if n in _HALLUCINATIONS or len(n) <= 1:
         return True
     words = n.split()
     if len(words) >= 4 and len(set(words)) <= max(1, len(words) // 4):   # "aero aero aero aero ..."
         return True
+    if len(words) >= 6 and len(set(words)) <= int(len(words) * 0.4):
+        return True
     if segments:
         if all((s.get("no_speech_prob") or 0) > 0.6 and (s.get("avg_logprob") or 0) < -0.8 for s in segments):
+            return True
+        if n in _SOFT_HALLUCINATIONS and any(
+            (s.get("no_speech_prob") or 0) > 0.35 or (s.get("avg_logprob") or 0) < -0.55 for s in segments
+        ):
             return True
         if any((s.get("compression_ratio") or 0) > 2.4 for s in segments):
             return True
@@ -1047,13 +1236,22 @@ def is_hallucination(text: str, segments=None) -> bool:
 
 
 _http = None
+_http_local = threading.local()
+
+
+def _get_http_session():
+    if _http is not None:
+        return _http
+    sess = getattr(_http_local, "session", None)
+    if sess is None:
+        import requests
+        sess = requests.Session()
+        _http_local.session = sess
+    return sess
 
 
 def transcribe(pcm: bytes, rate: int) -> str | None:
-    global _http
-    import requests
-    if _http is None:
-        _http = requests.Session()
+    sess = _get_http_session()
     wav = _pcm_to_wav(pcm, rate)
     key = get_groq_key()
     if key:
@@ -1069,14 +1267,14 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
                 continue
             tried.add(model)
             try:
-                r = _http.post(
+                r = sess.post(
                     "https://api.groq.com/openai/v1/audio/transcriptions",
                     headers={"Authorization": f"Bearer {key}"},
                     files={"file": ("speech.wav", wav, "audio/wav")},
                     # Deliberately NO "prompt": priming Whisper with names made it echo them on silence.
                     data={"model": model, "language": "en", "temperature": "0",
                           "response_format": "verbose_json"},
-                    timeout=6)
+                    timeout=10)
                 if r.status_code == 200:
                     try:
                         report_stt_result(model, 200)
@@ -1084,7 +1282,10 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
                         pass
                     j = r.json()
                     txt = (j.get("text") or "").strip()
-                    return None if is_hallucination(txt, j.get("segments")) else txt
+                    if is_hallucination(txt, j.get("segments")):
+                        log_comms("STT_DROP", repr(txt))
+                        return None
+                    return txt
                 hdrs = getattr(r, "headers", None) or {}
                 try:
                     retry_after = float(hdrs.get("retry-after", 30.0) or 30.0)
@@ -1197,24 +1398,19 @@ def _flush_held_utterance():
         submit_utterance(("voice_text", txt))
 
 
-def handle_audio(pcm: bytes, rate: int):
-    dur = len(pcm) / 2 / rate
-    if not STATE["listening"] and dur > 9:
-        return
-    t0 = time.time()
-    heard = transcribe(pcm, rate)
+def _process_heard_text(heard: str, source: str = "voice"):
     if not heard:
         return
-    log_comms("STT", f"{heard} ({int((time.time() - t0) * 1000)}ms, {dur:.1f}s audio)")
     if STATE["listening"]:
         if heard.lower().strip(" .,!?") in _STOP_WORDS:
-            STATE["heard_text"] = ""
+            with _ui_lock:
+                STATE["heard_text"] = ""
             with _held_lock:
                 if _HELD_UTT["timer"]:
                     _HELD_UTT["timer"].cancel()
                 _HELD_UTT["text"] = ""
                 _HELD_UTT["timer"] = None
-            execute_turn(heard)
+            execute_turn(heard, source=source)
             return
         with _held_lock:
             prev = _HELD_UTT["text"]
@@ -1224,17 +1420,19 @@ def handle_audio(pcm: bytes, rate: int):
             combined = f"{prev} {heard}".strip() if prev else heard
             if not prev and should_hold_partial(combined):
                 _HELD_UTT["text"] = combined
-                t = threading.Timer(1.4, _flush_held_utterance)
+                t = threading.Timer(0.55, _flush_held_utterance)
                 t.daemon = True
                 t.start()
                 _HELD_UTT["timer"] = t
-                STATE["heard_text"] = ""
-                STATE["pill_text"] = f'"{combined}..."'
+                with _ui_lock:
+                    STATE["heard_text"] = ""
+                    STATE["pill_text"] = f'"{combined}..."'
                 push_ui()
                 return
             _HELD_UTT["text"] = ""
-        STATE["heard_text"] = combined[:120]
-        execute_turn(combined, source="voice")
+        with _ui_lock:
+            STATE["heard_text"] = combined[:120]
+        execute_turn(combined, source=source)
         return
     ok, rest = find_wake(heard)
     if not ok:
@@ -1243,7 +1441,19 @@ def handle_audio(pcm: bytes, rate: int):
     switch_to_live_listen()
     rest_norm = _norm(rest)
     if len(rest.split()) >= 2 or (len(rest_norm) >= 3 and rest_norm not in _HALLUCINATIONS):
-        execute_turn(rest, source="voice")
+        execute_turn(rest, source=source)
+
+
+def handle_audio(pcm: bytes, rate: int):
+    dur = len(pcm) / 2 / rate
+    if not STATE["listening"] and dur > 9:
+        return
+    t0 = time.time()
+    heard = transcribe(pcm, rate)
+    if not heard:
+        return
+    log_comms("STT", f"{heard} ({int((time.time() - t0) * 1000)}ms, {dur:.1f}s audio)")
+    _process_heard_text(heard, source="voice")
 
 
 def worker_loop():
@@ -1254,7 +1464,9 @@ def worker_loop():
                 if kind in ("text", "typed"):
                     execute_turn(str(payload), source="text")
                 elif kind == "voice_text":
-                    execute_turn(str(payload), source="voice")
+                    early_txt = str(payload).strip()
+                    if early_txt and not is_hallucination(early_txt):
+                        _process_heard_text(early_txt, source="voice")
                 else:
                     pcm, rate = payload
                     handle_audio(pcm, rate)
@@ -1288,43 +1500,218 @@ def frame_rms(buf: bytes) -> float:
     return math.sqrt(sum(x * x for x in a) / len(a)) if a else 0.0
 
 
+def _condition_pcm(raw_pcm: bytes) -> bytes | None:
+    """Remove DC offset, drop ultra-quiet murmurs, and apply percentile-safe AGC (-4 dBFS target)."""
+    if not raw_pcm:
+        return None
+    samples = array.array("h")
+    samples.frombytes(raw_pcm)
+    n = len(samples)
+    if not n:
+        return None
+    mean = sum(samples) / n
+    centered = [x - mean for x in samples]
+    abs_vals = [abs(x) for x in centered]
+    peak = max(abs_vals)
+    rms = math.sqrt(sum(x * x for x in centered) / n)
+    if peak < 700 or rms < 160:
+        return None
+    # Use 98th percentile envelope so a single transient click doesn't starve soft voice gain
+    sorted_abs = sorted(abs_vals)
+    p98 = sorted_abs[min(n - 1, int(n * 0.98))]
+    ref_amp = max(float(p98), float(rms) * 1.4, 1.0)
+    gain = 1.0
+    if 450 <= peak and ref_amp < 18500:
+        gain = min(8.0, 18500.0 / ref_amp)
+    if gain > 1.15:
+        out = array.array("h", (max(-32767, min(32767, int(round(x * gain)))) for x in centered))
+    elif abs(mean) >= 4.0:
+        out = array.array("h", (max(-32767, min(32767, int(round(x)))) for x in centered))
+    else:
+        return raw_pcm
+    return out.tobytes()
+
+
+def list_input_devices(pa=None, force: bool = False) -> list[dict]:
+    """Enumerate available PyAudio input devices with smart selection scores (cached briefly)."""
+    if pa is None and not force:
+        with _MIC_CACHE_LOCK:
+            if _MIC_CACHE["devs"] and (time.time() - _MIC_CACHE["ts"]) < 4.0:
+                return [dict(d) for d in _MIC_CACHE["devs"]]
+    own_pa = False
+    if pa is None:
+        try:
+            import pyaudio
+            pa = pyaudio.PyAudio()
+            own_pa = True
+        except Exception:
+            return []
+    import pyaudio as _pyaudio
+    out: list[dict] = []
+    try:
+        try:
+            def_idx = int(pa.get_default_input_device_info()["index"])
+        except Exception:
+            def_idx = -1
+        for i in range(pa.get_device_count()):
+            try:
+                d = pa.get_device_info_by_index(i)
+            except Exception:
+                continue
+            ch = int(d.get("maxInputChannels", 0) or 0)
+            if ch <= 0:
+                continue
+            name = str(d.get("name", "") or "")
+            try:
+                ha = str(pa.get_host_api_info_by_index(d["hostApi"])["name"])
+            except Exception:
+                ha = ""
+            low = name.lower()
+            hal = ha.lower()
+            skip_probe = (
+                "wdm-ks" in hal
+                or any(k in low for k in ("sound mapper", "primary sound", "stereo mix", "pc speaker", "loopback", "what u hear", "wave out"))
+            )
+            if skip_probe:
+                ok_16k = False
+            else:
+                try:
+                    ok_16k = bool(pa.is_format_supported(
+                        VoiceEngine.RATE, input_device=i, input_channels=1, input_format=_pyaudio.paInt16
+                    ))
+                except Exception:
+                    ok_16k = False
+            score = 0
+            if any(k in low for k in ("sound mapper", "primary sound", "stereo mix", "pc speaker", "loopback", "what u hear", "wave out")):
+                score -= 300
+            if "wdm-ks" in hal:
+                score -= 120
+            elif "directsound" in hal:
+                score += 12
+            elif "mme" in hal:
+                score += 8
+            if any(k in low for k in ("hands-free", "bthhfenum", "ag audio", "headset", "bluetooth", "airpods", "buds")):
+                score -= 60
+            elif any(k in low for k in ("microphone array", "smart sound", "intel", "realtek", "conexant", "yeti", "shure", "rode", "elgato", "usb", "webcam", "microphone")):
+                score += 120
+            if ch >= 2:
+                score += 15
+            if i == def_idx:
+                score += 3
+            if not ok_16k:
+                score -= 500
+            out.append({
+                "index": i,
+                "name": name,
+                "host_api": ha,
+                "channels": ch,
+                "rate": float(d.get("defaultSampleRate", 0.0) or 0.0),
+                "is_default": (i == def_idx),
+                "supported_16k": ok_16k,
+                "score": score,
+            })
+        if own_pa:
+            with _MIC_CACHE_LOCK:
+                _MIC_CACHE["devs"] = [dict(d) for d in out]
+                _MIC_CACHE["ts"] = time.time()
+    finally:
+        if own_pa and pa is not None:
+            try:
+                pa.terminate()
+            except Exception:
+                pass
+    return out
+
+
+def _select_input_device(pa) -> tuple[int | None, dict | None]:
+    """Select the highest-quality 16kHz input mic, avoiding Bluetooth Hands-Free SCO when an array/USB mic exists."""
+    devs = list_input_devices(pa)
+    if not devs:
+        return None, None
+    by_idx = {d["index"]: d for d in devs}
+    pref = STATE.get("mic_index")
+    if pref is None:
+        env_idx = os.environ.get("AERO_MIC_INDEX", "").strip()
+        if env_idx:
+            try:
+                pref = int(env_idx)
+            except Exception:
+                pref = None
+    if isinstance(pref, int) and pref in by_idx and by_idx[pref]["supported_16k"]:
+        return pref, by_idx[pref]
+    supported = [d for d in devs if d["supported_16k"]]
+    if not supported:
+        return None, None
+    best = max(supported, key=lambda d: (d["score"], d["channels"], -d["index"]))
+    return best["index"], best
+
+
 class VoiceEngine:
     RATE = 16000
     FRAME = 480                 # 30 ms
     PREROLL = 15                # 450 ms kept before speech onset
-    START_FRAMES = 3            # 90 ms of voice starts an utterance
+    START_FRAMES = 4            # 120 ms of voice starts an utterance
     BARGE_FRAMES = 9            # 270 ms of loud voice over TTS = barge-in
-    END_SILENCE = 25            # 750 ms of silence ends it
-    MIN_VOICED = 8              # < 240 ms of voice is a click/cough, discarded
+    END_SILENCE = 13            # 390 ms of silence ends it (snappy Freefall-like cadence)
+    MIN_VOICED = 10             # < 300 ms of voice is a click/cough, discarded
     MAX_FRAMES = 500            # 15 s hard cap
-    MIN_ABS, FLOOR_K = 380.0, 2.8
+    MIN_ABS, FLOOR_K = 480.0, 3.1
     SPEAK_ABS, SPEAK_K = 2200.0, 6.0
 
-    def __init__(self, on_utterance, is_speaking, on_barge_in, on_level):
+    def __init__(self, on_utterance, is_speaking, on_barge_in, on_level, early_transcribe_fn=None):
         self.on_utterance, self.is_speaking = on_utterance, is_speaking
         self.on_barge_in, self.on_level = on_barge_in, on_level
+        self.early_transcribe_fn = early_transcribe_fn
         self.mute_until = 0.0
         self._stop = threading.Event()
+        self._reopen = threading.Event()
         self.floor = 300.0
 
     def stop(self):
         self._stop.set()
 
+    def request_reopen(self):
+        self._reopen.set()
+
     def run(self):
         while not self._stop.is_set():
             pa = stream = None
+            reopen_req = False
+            dev_idx = None
             try:
                 import pyaudio
+                self._reopen.clear()
                 pa = pyaudio.PyAudio()
-                stream = pa.open(format=pyaudio.paInt16, channels=1, rate=self.RATE, input=True,
-                                 frames_per_buffer=self.FRAME)
+                dev_idx, dev_info = _select_input_device(pa)
+                open_kw = dict(format=pyaudio.paInt16, channels=1, rate=self.RATE,
+                               input=True, frames_per_buffer=self.FRAME)
+                if dev_idx is not None:
+                    open_kw["input_device_index"] = dev_idx
+                try:
+                    stream = pa.open(**open_kw)
+                except Exception:
+                    if dev_idx is not None:
+                        if STATE.get("mic_index") == dev_idx:
+                            STATE["mic_index"] = None
+                        open_kw.pop("input_device_index", None)
+                        dev_idx, dev_info = None, None
+                        stream = pa.open(**open_kw)
+                    else:
+                        raise
+                dev_name = (dev_info or {}).get("name") or "System Default Mic"
+                host_api = (dev_info or {}).get("host_api") or "Default"
+                ch = (dev_info or {}).get("channels") or 1
                 STATE["mic_ok"] = True
+                STATE["mic_device"] = dev_name
+                log_comms("MIC", f"Bound [{dev_idx if dev_idx is not None else 'default'}] {dev_name} ({host_api}, ch={ch})")
+                add_log("MIC", f"Mic: {dev_name[:42]}")
                 self._loop(stream)
+                reopen_req = self._reopen.is_set()
             except Exception as e:
                 STATE["mic_ok"] = False
                 log_comms("MIC_ERR", f"{type(e).__name__}: {e}")
                 add_log("MIC", "Microphone unavailable, retrying...")
-                time.sleep(3)
+                time.sleep(2.5)
             finally:
                 try:
                     if stream:
@@ -1334,12 +1721,24 @@ class VoiceEngine:
                         pa.terminate()
                 except Exception:
                     pass
+                if reopen_req and not self._stop.is_set():
+                    time.sleep(0.15)
 
     def _loop(self, stream):
         pre = deque(maxlen=self.PREROLL)
         frames: list[bytes] = []
         in_speech, starts, voiced, silence, n = False, 0, 0, 0, 0
-        while not self._stop.is_set():
+        early = (
+            freefall_rt.EarlyTranscriber(
+                self.early_transcribe_fn,
+                rate=self.RATE,
+                pause_ms=240,
+                condition_fn=_condition_pcm,
+            )
+            if callable(self.early_transcribe_fn)
+            else None
+        )
+        while not self._stop.is_set() and not self._reopen.is_set():
             data = stream.read(self.FRAME, exception_on_overflow=False)
             rms = frame_rms(data)
             n += 1
@@ -1360,10 +1759,16 @@ class VoiceEngine:
                 if n > 20 and starts >= (self.BARGE_FRAMES if speaking else self.START_FRAMES):
                     in_speech, voiced, silence = True, starts, 0
                     frames = list(pre)[-(8 if speaking else self.PREROLL):]
+                    if early is not None:
+                        early.reset()
+                        for _pf in frames:
+                            early.feed(_pf, loud=True, get_audio_so_far=lambda f=frames: b"".join(f))
                     if speaking:
                         self.on_barge_in()
             else:
                 frames.append(data)
+                if early is not None and STATE.get("listening"):
+                    early.feed(data, loud=loud, get_audio_so_far=lambda f=frames: b"".join(f))
                 if loud:
                     voiced, silence = voiced + 1, 0
                 else:
@@ -1371,7 +1776,17 @@ class VoiceEngine:
                 if silence >= self.END_SILENCE or len(frames) >= self.MAX_FRAMES:
                     keep = frames[:len(frames) - max(0, silence - 7)]      # trim silent tail, keep 210 ms
                     if voiced >= self.MIN_VOICED:
-                        self.on_utterance((b"".join(keep), self.RATE))
+                        # Zero-wait check so PyAudio capture thread never stalls for speculative STT
+                        early_txt = early.take(wait_s=0.0) if (early is not None and STATE.get("listening")) else None
+                        if early_txt:
+                            log_comms("EARLY_STT", early_txt)
+                            submit_utterance(("voice_text", early_txt))
+                        else:
+                            conditioned = _condition_pcm(b"".join(keep))
+                            if conditioned:
+                                self.on_utterance((conditioned, self.RATE))
+                    if early is not None:
+                        early.reset()
                     in_speech, starts, voiced, silence = False, 0, 0, 0
                     frames = []
                     pre.clear()
@@ -1386,6 +1801,39 @@ def _on_barge_in():
     add_log("VOICE", "Barge-in detected.")
 
 
+_last_type_focus = 0.0
+
+
+def focus_quick_type():
+    """Alt+T: bring Aero to front and focus the quick-type bar (hover input or War Room composer)."""
+    global _last_type_focus
+    now = time.time()
+    if now - _last_type_focus < 0.25:
+        return
+    _last_type_focus = now
+    win = STATE.get("win")
+    if STATE.get("expanded"):
+        hwnd = find_process_hwnd()
+        _bring_window_to_front(hwnd)
+        if win:
+            try:
+                win.evaluate_js("window.__aeroFocusInput&&window.__aeroFocusInput('war');")
+            except Exception:
+                pass
+        return
+    if STATE.get("ghost"):
+        with _toggle_lock:
+            STATE["ghost"] = False
+    apply_win32_geometry(expand=False, hover=True, animate=True)
+    hwnd = find_process_hwnd()
+    _bring_window_to_front(hwnd)
+    if win:
+        try:
+            win.evaluate_js("window.__aeroFocusInput&&window.__aeroFocusInput('hover');")
+        except Exception:
+            pass
+
+
 # ----------------------------------------------------------------------------
 # Hotkeys: RegisterHotKey (instant, consumed) with GetAsyncKeyState fallback
 # ----------------------------------------------------------------------------
@@ -1396,6 +1844,7 @@ def hotkey_thread():
         import keyboard
         for hk in ("alt+a", "alt+space", "shift+alt+space"):
             keyboard.add_hotkey(hk, switch_to_live_listen)
+        keyboard.add_hotkey("alt+t", focus_quick_type)
         keyboard.add_hotkey("alt+s", switch_to_standby)
         keyboard.add_hotkey("alt+g", lambda: set_ghost_mode(None))
         keyboard.add_hotkey("alt+q", hard_kill_aero)
@@ -1412,6 +1861,7 @@ def hotkey_thread():
         2: (0x53, switch_to_standby),
         3: (0x51, hard_kill_aero),
         4: (0x47, lambda: set_ghost_mode(None)),
+        5: (0x54, focus_quick_type),
     }
     for i, (vk, _) in acts.items():
         try:
@@ -1431,7 +1881,7 @@ def hotkey_thread():
 def poll_hotkeys():
     u = ctypes.windll.user32
     down = lambda vk: bool(u.GetAsyncKeyState(vk) & 0x8000)
-    prev = {"a": False, "s": False, "g": False}
+    prev = {"a": False, "s": False, "g": False, "t": False}
     while True:
         try:
             # Check VK_MENU, VK_LMENU, VK_RMENU
@@ -1443,13 +1893,14 @@ def poll_hotkeys():
                     ("a", 0x41, switch_to_live_listen),
                     ("s", 0x53, switch_to_standby),
                     ("g", 0x47, lambda: set_ghost_mode(None)),
+                    ("t", 0x54, focus_quick_type),
                 ):
                     cur = down(vk)
                     if cur and not prev[name]:
                         threading.Thread(target=fn, daemon=True).start()
                     prev[name] = cur
             else:
-                prev["a"] = prev["s"] = prev["g"] = False
+                prev["a"] = prev["s"] = prev["g"] = prev["t"] = False
         except Exception:
             pass
         time.sleep(0.02)
@@ -1458,40 +1909,252 @@ def poll_hotkeys():
 # ----------------------------------------------------------------------------
 # Live Windows 11 Media Transport Controls (SMTC) Loop
 # ----------------------------------------------------------------------------
+_WARM_MEDIA_PALETTES = (
+    ("#f59e0b", "#fb7185"),
+    ("#fb923c", "#facc15"),
+    ("#f43f5e", "#a78bfa"),
+    ("#818cf8", "#f472b6"),
+    ("#ec4899", "#f59e0b"),
+)
+
+
+def _warm_fallback_colors(title: str, artist: str) -> tuple[str, str]:
+    seed = sum(ord(ch) for ch in f"{title}|{artist}") % len(_WARM_MEDIA_PALETTES)
+    return _WARM_MEDIA_PALETTES[seed]
+
+
+def _hls_to_hex(h: float, l: float, s: float) -> str:
+    r, g, b = colorsys.hls_to_rgb(h % 1.0, max(0.0, min(1.0, l)), max(0.0, min(1.0, s)))
+    return f"#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}"
+
+
+def _extract_art_and_palette(raw_bytes: bytes, title: str, artist: str) -> tuple[str, str, str]:
+    """Resize album art to 64x64 JPEG data URI and extract two harmonious vibrant hex colors."""
+    c1, c2 = _warm_fallback_colors(title, artist)
+    if not raw_bytes:
+        return "", c1, c2
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(raw_bytes)) as src:
+            rgb_im = src.convert("RGB")
+            thumb = ImageOps.fit(rgb_im, (64, 64), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            thumb.save(buf, format="JPEG", quality=86, optimize=True)
+            b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            data_uri = f"data:image/jpeg;base64,{b64}"
+
+            sample = thumb.resize((24, 24), Image.Resampling.BILINEAR)
+            bins: list[list] = [[0.0, 0.0, 0.0, 0.0] for _ in range(12)]
+            pixels = sample.get_flattened_data() if hasattr(sample, "get_flattened_data") else sample.getdata()
+            for r, g, b in pixels:
+                rf, gf, bf = r / 255.0, g / 255.0, b / 255.0
+                h, s, v = colorsys.rgb_to_hsv(rf, gf, bf)
+                if v < 0.16 or s < 0.16 or (s < 0.20 and v > 0.88):
+                    continue
+                w = (s ** 1.2) * (0.45 + 0.55 * v)
+                bi = int(h * 12) % 12
+                bins[bi][0] += w
+                bins[bi][1] += rf * w
+                bins[bi][2] += gf * w
+                bins[bi][3] += bf * w
+
+            ranked = sorted(range(12), key=lambda i: bins[i][0], reverse=True)
+            if bins[ranked[0]][0] > 0:
+                b1 = ranked[0]
+                w1 = bins[b1][0]
+                h1, l1, s1 = colorsys.rgb_to_hls(bins[b1][1] / w1, bins[b1][2] / w1, bins[b1][3] / w1)
+                c1 = _hls_to_hex(h1, min(0.68, max(0.52, l1)), min(0.88, max(0.58, s1)))
+                b2 = None
+                for cand in ranked[1:]:
+                    if bins[cand][0] <= 0:
+                        break
+                    dist = min((cand - b1) % 12, (b1 - cand) % 12)
+                    if dist >= 2:
+                        b2 = cand
+                        break
+                if b2 is None and bins[ranked[1]][0] > bins[ranked[0]][0] * 0.18:
+                    b2 = ranked[1]
+                if b2 is not None:
+                    w2 = bins[b2][0]
+                    h2, l2, s2 = colorsys.rgb_to_hls(bins[b2][1] / w2, bins[b2][2] / w2, bins[b2][3] / w2)
+                    c2 = _hls_to_hex(h2, min(0.74, max(0.58, l2)), min(0.86, max(0.55, s2)))
+                else:
+                    c2 = _hls_to_hex(h1 + 0.09, min(0.74, max(0.58, l1 + 0.08)), min(0.86, max(0.55, s1)))
+            return data_uri, c1, c2
+    except Exception:
+        return "", c1, c2
+
+
+async def _read_thumbnail_bytes(thumb_ref) -> bytes:
+    """Read WinRT SMTC thumbnail bytes in a chunked Buffer loop with strict timeouts (STA-safe)."""
+    if not thumb_ref:
+        return b""
+    stream = None
+    try:
+        import winsdk.windows.storage.streams as ws
+        stream = await asyncio.wait_for(thumb_ref.open_read_async(), timeout=1.5)
+        if not stream:
+            return b""
+        sz = int(getattr(stream, "size", 0) or 0)
+        target_cap = min(sz if sz > 0 else 512 * 1024, 4 * 1024 * 1024)
+        chunks: list[bytes] = []
+        total = 0
+        while total < target_cap:
+            want = min(65536, target_cap - total)
+            buf = ws.Buffer(want)
+            out_buf = await asyncio.wait_for(
+                stream.read_async(buf, want, ws.InputStreamOptions.READ_AHEAD),
+                timeout=1.5,
+            )
+            n = int(getattr(out_buf, "length", 0) or 0)
+            if n <= 0:
+                break
+            dr = ws.DataReader.from_buffer(out_buf)
+            try:
+                raw = bytearray(n)
+                dr.read_bytes(raw)
+                chunks.append(bytes(raw))
+                total += n
+            finally:
+                try:
+                    dr.close()
+                except Exception:
+                    pass
+            if sz > 0 and total >= sz:
+                break
+        return b"".join(chunks)
+    except Exception:
+        return b""
+    finally:
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
+async def _pick_best_smtc_session(mgr):
+    """Inspect current + all SMTC sessions and prefer an actively playing session over a stale paused one."""
+    cur = mgr.get_current_session()
+    sessions = list(mgr.get_sessions() or [])
+    candidates = []
+    if cur is not None:
+        candidates.append((cur, True))
+    for s in sessions:
+        candidates.append((s, False))
+
+    best = None
+    best_score = -1
+    seen_keys: set[tuple[str, str, int]] = set()
+    for s, is_cur in candidates:
+        try:
+            info = s.get_playback_info()
+            status_num = int(getattr(info, "playback_status", 0) or 0)
+            props = await asyncio.wait_for(s.try_get_media_properties_async(), timeout=1.2)
+            title = (getattr(props, "title", "") or "").strip() if props else ""
+            artist = (getattr(props, "artist", "") or "").strip() if props else ""
+            app_id = str(getattr(s, "source_app_user_model_id", "") or "")
+            sig = (app_id, title, status_num)
+            if not is_cur and sig in seen_keys:
+                continue
+            seen_keys.add(sig)
+            if status_num == 4 and title:
+                score = 40 + (2 if is_cur else 0)
+            elif status_num == 2 and title:
+                score = 30 + (2 if is_cur else 0)
+            elif status_num == 5 and title:
+                score = 20 + (2 if is_cur else 0)
+            elif is_cur:
+                score = 10 if status_num in (2, 4, 5) else 1
+            else:
+                score = 0
+            if score > best_score:
+                best_score = score
+                best = (s, info, props, status_num)
+        except Exception:
+            continue
+    return best
+
+
 async def _fetch_media_session():
+    empty = {
+        "active": False, "playing": False, "status_num": 0, "title": "", "artist": "",
+        "album": "", "position": 0.0, "duration": 0.0, "thumbnail": "", "c1": "", "c2": "",
+    }
     try:
         from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as MediaManager
-        mgr = await MediaManager.request_async()
-        s = mgr.get_current_session()
-        if not s:
-            return {"active": False, "playing": False, "status_num": 0, "title": "", "artist": "", "album": "", "position": 0.0, "duration": 0.0}
-        props = await s.try_get_media_properties_async()
-        info = s.get_playback_info()
+        mgr = await asyncio.wait_for(MediaManager.request_async(), timeout=1.5)
+        picked = await _pick_best_smtc_session(mgr)
+        if not picked:
+            return empty
+        s, info, props, status_num = picked
         tl = s.get_timeline_properties()
-        status_num = int(getattr(info, "playback_status", 0) or 0)
         # WinRT GlobalSystemMediaTransportControlsSessionPlaybackStatus: CHANGING=2, PLAYING=4, PAUSED=5
         playing = (status_num == 4)
         pos = tl.position.total_seconds() if tl and hasattr(tl, "position") else 0.0
         dur = tl.end_time.total_seconds() if tl and hasattr(tl, "end_time") else 0.0
-        title = props.title or ""
-        artist = props.artist or ""
+        title = (getattr(props, "title", "") or "") if props else ""
+        artist = (getattr(props, "artist", "") or "") if props else ""
+        album = (getattr(props, "album_title", "") or "") if props else ""
         active = bool(title and status_num in (4, 5))
+
+        thumb_uri, c1, c2 = "", "", ""
+        if active:
+            thumb_ref = getattr(props, "thumbnail", None) if props else None
+            app_id = str(getattr(s, "source_app_user_model_id", "") or "")
+            cache_key = (app_id, title.strip(), artist.strip())
+            now_mono = time.monotonic()
+            with _media_cache_lock:
+                cached = _MEDIA_ART_CACHE.get(cache_key)
+                fail_until = _MEDIA_THUMB_FAIL_UNTIL.get(cache_key, 0.0)
+            if cached and (cached.get("thumbnail") or not thumb_ref or now_mono < fail_until):
+                thumb_uri = cached["thumbnail"]
+                c1 = cached["c1"]
+                c2 = cached["c2"]
+            else:
+                raw_bytes = await _read_thumbnail_bytes(thumb_ref) if thumb_ref else b""
+                thumb_uri, c1, c2 = _extract_art_and_palette(raw_bytes, title, artist)
+                with _media_cache_lock:
+                    if thumb_ref and not raw_bytes:
+                        if len(_MEDIA_THUMB_FAIL_UNTIL) >= 32:
+                            try:
+                                _MEDIA_THUMB_FAIL_UNTIL.pop(next(iter(_MEDIA_THUMB_FAIL_UNTIL)))
+                            except Exception:
+                                _MEDIA_THUMB_FAIL_UNTIL.clear()
+                        _MEDIA_THUMB_FAIL_UNTIL[cache_key] = now_mono + 10.0
+                    else:
+                        _MEDIA_THUMB_FAIL_UNTIL.pop(cache_key, None)
+                    if len(_MEDIA_ART_CACHE) >= 24:
+                        try:
+                            _MEDIA_ART_CACHE.pop(next(iter(_MEDIA_ART_CACHE)))
+                        except Exception:
+                            _MEDIA_ART_CACHE.clear()
+                    _MEDIA_ART_CACHE[cache_key] = {"thumbnail": thumb_uri, "c1": c1, "c2": c2}
+
         return {
             "active": active,
             "playing": playing,
             "status_num": status_num,
             "title": title,
             "artist": artist,
-            "album": props.album_title or "",
+            "album": album,
             "position": round(pos, 1),
             "duration": round(dur, 1),
+            "thumbnail": thumb_uri,
+            "c1": c1,
+            "c2": c2,
         }
     except Exception:
-        return {"active": False, "playing": False, "status_num": 0, "title": "", "artist": "", "album": "", "position": 0.0, "duration": 0.0}
+        return empty
 
 
 def media_poll_loop():
     """Persistent background event loop for Windows 11 media session polling."""
+    if IS_WIN:
+        try:
+            ctypes.windll.ole32.CoInitializeEx(0, 0x0)  # COINIT_MULTITHREADED for WinRT async ops
+        except Exception:
+            pass
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
@@ -1506,6 +2169,10 @@ def media_poll_loop():
                 was_active = bool(prev.get("active", False))
                 was_playing = bool(prev.get("playing", False))
                 was_title = prev.get("title", "")
+                was_artist = prev.get("artist", "")
+                was_thumb = prev.get("thumbnail", "")
+                was_c1 = prev.get("c1", "")
+                was_c2 = prev.get("c2", "")
 
                 # Grace window (~1.5s) across SMTC CHANGING=2 track transitions so pill does not bounce 360->300->360
                 if m.get("status_num") == 2 and was_active:
@@ -1523,7 +2190,17 @@ def media_poll_loop():
                 if not STATE["expanded"] and not STATE.get("hovering", False):
                     if was_active != m["active"]:
                         refresh_pill_geometry(animate=True)
-                if was_active != m["active"] or was_playing != m["playing"] or was_title != m["title"]:
+                changed = (
+                    was_active != m["active"]
+                    or was_playing != m["playing"]
+                    or was_title != m["title"]
+                    or was_artist != m["artist"]
+                    or was_thumb != m.get("thumbnail", "")
+                    or was_c1 != m.get("c1", "")
+                    or was_c2 != m.get("c2", "")
+                    or (STATE.get("hovering") and m["playing"] and prev.get("position") != m.get("position"))
+                )
+                if changed:
                     push_ui()
             except Exception:
                 pass
@@ -1540,7 +2217,8 @@ def media_control_cmd(action: str):
         try:
             from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as MediaManager
             mgr = await MediaManager.request_async()
-            s = mgr.get_current_session()
+            picked = await _pick_best_smtc_session(mgr)
+            s = picked[0] if picked else mgr.get_current_session()
             if not s:
                 return
             if action == "toggle":
@@ -1551,7 +2229,10 @@ def media_control_cmd(action: str):
                 await s.try_skip_previous_async()
         except Exception:
             pass
-    threading.Thread(target=lambda: asyncio.run(_cmd()), daemon=True).start()
+    def _runner():
+        with com_thread_scope():
+            asyncio.run(_cmd())
+    threading.Thread(target=_runner, daemon=True).start()
 
 
 # ----------------------------------------------------------------------------
@@ -1612,6 +2293,8 @@ class AeroJsApi:
                 with open(env_path, "w", encoding="utf-8") as f:
                     f.write("\n".join(l for l in lines if l.strip()) + "\n")
             add_log("SYSTEM", "Gemini API key saved.")
+            MODELS.clear_bans()
+            ok = True
         elif m_groq:
             groq_val = m_groq.group(1)
             env_path = os.path.join(BASE_DIR, ".env")
@@ -1629,10 +2312,13 @@ class AeroJsApi:
                         pass
                 save_groq_key(groq_val)
             add_log("SYSTEM", "Groq API key saved.")
+            MODELS.clear_bans()
+            ok = True
         else:
-            save_groq_key(raw)
-            add_log("SYSTEM", "API key checked.")
+            add_log("SYSTEM", "Unrecognized key format (expecting gsk_ or AIza).")
+            ok = False
         push_ui()
+        return ok
 
     def toggle_ghost(self):
         threading.Thread(target=set_ghost_mode, args=(None,), daemon=True).start()
@@ -1650,10 +2336,12 @@ class AeroJsApi:
         push_ui()
 
     def set_persona(self, persona):
-        chosen = voice_engine.set_persona(str(persona or "jarvis"))
-        STATE["persona"] = chosen
-        add_log("VOICE", f"Persona switched to {chosen.upper()}.")
-        show_toast("VOICE", f"Persona: {chosen.capitalize()}", "DONE", 1.8)
+        chosen = voice_engine.set_persona(str(persona or "miss_minutes"))
+        with _ui_lock:
+            STATE["persona"] = chosen
+        label = "Miss Minutes" if chosen == "miss_minutes" else chosen.capitalize()
+        add_log("VOICE", f"Persona switched to {label}.")
+        show_toast("VOICE", f"Persona: {label}", "DONE", 1.8)
 
     def reset_chat(self):
         try:
@@ -1713,7 +2401,7 @@ class AeroJsApi:
 
         def _run():
             try:
-                if act in ("gemini_neon", "arrange_split"):
+                if act in ("gemini_neon", "arrange_split", "self_heal", "open_antigravity"):
                     collapse_for_action_cb()
                 if act == "self_heal":
                     set_agent("NOVA", "EXECUTING", "Self-heal via Antigravity")
@@ -1760,6 +2448,41 @@ class AeroJsApi:
     def kill_aero(self):
         hard_kill_aero()
 
+    def list_mic_devices(self):
+        return [
+            {
+                "index": d["index"],
+                "name": d["name"],
+                "host_api": d["host_api"],
+                "channels": d["channels"],
+                "default": d["is_default"],
+                "selected": d["name"] == STATE.get("mic_device"),
+            }
+            for d in list_input_devices()
+            if d["supported_16k"] and d["score"] > -200 and "wdm-ks" not in d["host_api"].lower()
+        ]
+
+    def set_mic_device(self, idx):
+        if idx is None or str(idx).strip() in ("", "-1", "auto"):
+            STATE["mic_index"] = None
+        else:
+            try:
+                val = int(idx)
+            except Exception:
+                return False
+            devs = list_input_devices()
+            valid = {d["index"]: d for d in devs if d["supported_16k"] and d["score"] > -200}
+            if val not in valid:
+                return False
+            STATE["mic_index"] = val
+        if ENGINE and hasattr(ENGINE, "request_reopen"):
+            ENGINE.request_reopen()
+        push_ui()
+        return True
+
+    def focus_input(self):
+        threading.Thread(target=focus_quick_type, daemon=True).start()
+
 
 def ui_pump():
     """20 Hz mic level for the avatar, 1 Hz full telemetry, reassert Always-On-Top."""
@@ -1778,9 +2501,9 @@ def ui_pump():
         elif has_toast:
             was_toast = True
         try:
-            lvl = STATE["level"] if STATE["mode"] != "STANDBY" or STATE["listening"] else STATE["level"] * 0.5
             with _ui_lock:
-                win.evaluate_js(f"window.setLevel&&window.setLevel({lvl:.3f});")
+                lvl = STATE["level"] if STATE["mode"] != "STANDBY" or STATE["listening"] else STATE["level"] * 0.5
+            win.evaluate_js(f"window.setLevel&&window.setLevel({lvl:.3f});")
         except Exception:
             pass
         if tick % 20 == 0:
@@ -1832,8 +2555,14 @@ def main():
 
     register_timer_callback(_on_timer_complete)
     voice_engine.warm_up(blocking=False)
-    ENGINE = VoiceEngine(lambda item: submit_utterance(("audio", item)),
-                         lambda: STATE["speaking"], _on_barge_in, _on_level)
+    freefall_rt.ensure_screen_ring_started()
+    ENGINE = VoiceEngine(
+        lambda item: submit_utterance(("audio", item)),
+        lambda: STATE["speaking"],
+        _on_barge_in,
+        _on_level,
+        early_transcribe_fn=transcribe,
+    )
     for fn in (hotkey_thread, worker_loop, ui_pump, media_poll_loop, _ipc_server, ENGINE.run):
         threading.Thread(target=fn, daemon=True).start()
 

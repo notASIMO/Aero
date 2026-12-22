@@ -4,7 +4,7 @@
 
 **Voice-First Windows 11 AI Assistant & Skydive Computer-Use OS Agent**
 
-*Translucent Dynamic Island HUD · Talk-or-Type War Room · ~75 ms Offline Piper Jarvis/Ultron Voice · Groq-Primary Tool Calling · Windows UIAutomation · FastAPI / LangChain / MCP Multi-Agent Backend*
+*Translucent Dynamic Island HUD · Cosmic Galaxy Core · ~60 ms Offline Piper Miss Minutes / Jarvis / Ultron Voice · Freefall Real-Time Speculative Audio + Screen Ring · Groq-Primary Tool Calling · Windows UIAutomation · FastAPI / LangChain / MCP Multi-Agent Backend*
 
 [![CI](https://github.com/notASIMO/Aero/actions/workflows/ci.yml/badge.svg)](https://github.com/notASIMO/Aero/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
@@ -17,19 +17,19 @@
 
 ## About
 
-**Aero OS** is a desktop AI executive and computer-use agent built specifically for Windows 11. It pairs an always-accessible, translucent **Dynamic Island** overlay (`pywebview` + Win32) with an expandable **War Room** command deck, a streaming **Groq-first** LLM & Whisper voice pipeline, local offline neural text-to-speech (**Jarvis** and **Ultron** personas via Piper ONNX), **Windows UIAutomation** browser/OS control, and a continuous **Skydive / Freefall-style screen-action loop** for arbitrary multi-step desktop workflows.
+**Aero OS** is a desktop AI executive and computer-use agent built specifically for Windows 11. It pairs an always-accessible, translucent **Dynamic Island** overlay (`pywebview` + Win32) with a cosmic **Galaxy War Room** command deck, a Freefall-inspired real-time pipeline (`FrameRing`, `ChangeGate`, speculative `EarlyTranscriber`, non-blocking async speech, generic UIA/Vision element grounding), local offline neural text-to-speech led by **Miss Minutes** (plus **Jarvis**, **Ultron**, and **Edge** personas via Piper ONNX) with natural human spoken-text normalization, and a Groq-or-Gemini **Skydive visual computer-use engine**.
 
 ### Key Highlights
 
-- **Apple-Style Dynamic Island + Frosted War Room (`main.py`, `ui.html`)**:
-  - Sits unobtrusively at the top bezel across Windows 11 virtual desktops (`WS_EX_TOOLWINDOW`), surfacing live Windows SMTC media controls (`Playing = 4` / `Paused = 5`), active speech transcripts, countdown timers, and toast notifications without losing user input behind paused media.
-  - Supports adjustable **glass translucency**, click-through **Ghost Mode (`Alt+G` / `WS_EX_TRANSPARENT`)**, pill dragging (`move_island`), hover **"Talk or type"** quick input (`420×164`), and a reworked **2-column War Room (`960×620`)** featuring a 3D WebGL Arc Reactor, non-jumping sticky scrollback, Markdown + code copy blocks, and collapsible tool-trace cards.
-- **Low-Latency Voice Pipeline & Offline Personas (`voice_engine.py`, `main.py`)**:
-  - Adaptive-noise-floor VAD with 450 ms pre-roll, continuous speaker barge-in, prompt-free Groq Whisper STT (`whisper-large-v3-turbo` → `whisper-large-v3` on HTTP 429 → Gemini/Google fallback), and TTS-echo hallucination filtering.
-  - **Offline Piper ONNX Synthesis**: Streams PCM directly through `sounddevice` with **Jarvis** (`en_GB-jarvis-high.onnx`, ~75 ms local synthesis) and **Ultron** (`en_US-ryan-low.onnx` + stateful baritone comb DSP), with `edge-tts`, offline WinRT `SpeechSynthesizer`, and explicit System32 PowerShell SAPI fallbacks.
-- **Groq-Primary Brain & Skydive Computer-Use (`brain.py`, `computer_use.py`)**:
-  - Dynamically discovers active models via Groq `/models`, quarantines 404/429 models, strips leaked `<think>` / `(Note: ...)` artifacts, supports ordinal-only clicking (`ui_click`), and falls back cleanly to Gemini (`gemini-3.8-flash`) only when Groq fails or hits rate limits.
-  - **`skydive_act`**: Continuous screenshot + accessibility-tree computer-use engine (`gemini-2.5-computer-use-preview-10-2025` with structured `gemini-3.8-flash` JSON fallback), virtual-screen 0–999 coordinate denormalization, Win32 `SendInput` (`OUR_TAG = 0x05C7D1FE`), Aero window click exclusion, 2.5 s/6 px click deduplication, unnamed password-field detection, destructive hotkey/label confirmation gates, and `Esc` kill-switch abort.
+- **iQOO / Apple-Style Dynamic Island + Cosmic Galaxy Cockpit War Room (`main.py`, `ui.html`)**:
+  - Sits unobtrusively at the top bezel across Windows 11 virtual desktops (`WS_EX_TOOLWINDOW`), surfacing live Windows SMTC media controls (`Playing = 4` / `Paused = 5`) with **album art thumbnails and song-adaptive palette extraction** (`--song-c1` / `--song-c2`), active speech transcripts, countdown timers, and toast notifications.
+  - Supports adjustable **glass translucency**, click-through **Ghost Mode (`Alt+G` / `WS_EX_TRANSPARENT`)**, pill dragging (`move_island`), hover **"Talk or type"** quick input (`420×164`), instant typing focus (`Alt+T` global, `Ctrl+K` / `/` in-window), interactive microphone switcher (`#micchip`), and an expandable **fullscreen Cosmic Galaxy War Room** featuring a 3D WebGL spiral galaxy sphere & holographic base rings, non-jumping sticky scrollback, Markdown + code copy blocks, and collapsible tool-trace cards.
+- **Freefall-Speed Real-Time Voice Pipeline & Miss Minutes Persona (`voice_engine.py`, `freefall_rt.py`, `main.py`)**:
+  - Smart microphone selection (prefers high-bandwidth array/USB mics like Intel Smart Sound over low-bitrate Bluetooth Hands-Free SCO profiles, with `AERO_MIC_INDEX` / `set_mic_device`), percentile-safe AGC PCM conditioning, adaptive-noise-floor VAD with 450 ms pre-roll & 390 ms snappy release, **speculative `EarlyTranscriber`** starting Whisper during natural speech pauses, continuous speaker barge-in, prompt-free Groq Whisper STT (`whisper-large-v3-turbo` → `whisper-large-v3` on HTTP 429 → Gemini/Google fallback), and non-blocking speech output so follow-up commands execute immediately while speaking.
+  - **Offline Piper ONNX Synthesis & Human Spoken Normalizer**: Streams PCM directly through `sounddevice` with **Miss Minutes** (`en_US-amy-medium.onnx` + warm expressive TVA DSP), **Jarvis** (`en_GB-jarvis-high.onnx`), and **Ultron** (`en_US-ryan-low.onnx` + stateful baritone comb DSP), converting raw URLs, paths, hotkeys, underscores, and screen dumps into natural conversational speech via `humanize_for_speech()`.
+- **Groq SSE Streaming Brain & Freefall/Skydive Computer-Use (`brain.py`, `computer_use.py`, `freefall_rt.py`)**:
+  - Dynamically discovers active models via Groq `/models`, streams Groq chat tokens via SSE, quarantines 404/429 models, strips leaked `<think>` / `(Note: ...)` artifacts, waits generically for active UIA editable focus (`ensure_active_editable_focus`) before typing across arbitrary apps/sites, and falls back cleanly to Gemini (`gemini-3.8-flash`) only when Groq fails or hits rate limits.
+  - **`skydive_act` + `FrameRing`**: Continuous background screen-ring (`0 ms` fresh frames) + accessibility-tree + **Groq or Gemini multimodal vision** loop (`gemini-2.5-computer-use-preview-10-2025` / `meta-llama/llama-4-scout-17b-16e-instruct`), virtual-screen 0–999 coordinate denormalization, Win32 `SendInput` (`OUR_TAG = 0x05C7D1FE`), Aero window click exclusion, 2.5 s/6 px click deduplication, unnamed password-field detection, destructive confirmation gates, and `Esc` kill-switch abort.
 - **Deterministic Windows UIAutomation & Self-Healing Bridges (`tools.py`, `overlay.py`)**:
   - Brave/Chrome tab inspection (`[TAB_TRACE]` diagnostics + URL launch deduplication so commands never spawn runaway duplicate tabs), Spotify & YouTube playback/selection, multi-monitor DWM-aware **window tiling (`arrange_windows`)**, click-through on-screen guidance beams (`overlay.py`), persistent notes, talking timers, file search, **VS Code Antigravity Bridge** (strictly targeting `antigravity.*` and `agy.exe`, never GitHub Copilot), and **Brave Gemini Neon** clipboard-verified handoff.
 - **Async Hybrid Multi-Agent FastAPI + LangChain + MCP Core (`core/`)**:
@@ -126,6 +126,7 @@ python core_agent.py
 | Hotkey | Action |
 | --- | --- |
 | `Alt + A` | Activate **Live Listening** mode (or launch Aero if watchdog is running) |
+| `Alt + T` | Focus **Quick Type** input (`hov-cmd` hover bar or War Room composer) without clicking |
 | `Alt + S` | Switch to **Standby** passive wake-word listening (`"Hey Aero"` / `"Jarvis"`) |
 | `Alt + G` | Toggle **Ghost Click-Through Mode** (`WS_EX_TRANSPARENT` + 48% translucent pill) |
 | `Alt + Q` | Hard-kill Aero and release audio streams immediately |
@@ -167,7 +168,7 @@ python tools.py --diag spotify
 ```text
 Aero/
 ├── main.py                     # Win32 Dynamic Island overlay, SMTC polling, VAD/STT pipeline, WebView2 API
-├── ui.html                     # Reworked Dynamic Island hover card + 2-column frosted War Room HUD
+├── ui.html                     # Song-adaptive Dynamic Island hover card + Fullscreen Obsidian Spatial War Room HUD
 ├── brain.py                    # Groq-primary native tool dispatcher, Gemini failover, sanitizer, STT bans
 ├── computer_use.py             # Skydive/Freefall continuous screen-action engine & safety gates
 ├── voice_engine.py             # Streaming Piper ONNX (Jarvis/Ultron DSP), edge-tts, WinRT & PowerShell TTS
@@ -182,7 +183,7 @@ Aero/
 │   └── async_llm.py            # Async streaming httpx client across event loops
 ├── extensions/aero-bridge/     # Loopback VS Code extension strictly targeting Antigravity commands
 ├── scripts/download_voices.py  # Helper to fetch offline Piper Jarvis & Ultron ONNX voices
-├── tests/                      # Automated pytest suite (95 tests across desktop UI, brain, tools, Skydive, MCP)
+├── tests/                      # Automated pytest suite (98 tests across desktop UI, brain, tools, Skydive, MCP)
 ├── requirements.txt            # Python runtime and test dependencies
 └── .env.example                # Environment variable template
 ```
