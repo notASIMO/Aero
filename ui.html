@@ -10,7 +10,7 @@
      COSMIC OBSIDIAN & SOLAR ASTRAL PALETTE
      Switchable live via data-theme="astral|crimson|amethyst|horizon"
      ========================================================================= */
-  --void:#03040a;
+  --void:#02040a;
   --base-pill:rgba(9,10,16,0.88);
   --panel:rgba(10,12,20,0.62);
   --panel-hi:rgba(17,20,33,0.82);
@@ -458,18 +458,6 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
 .gb.kill{color:#fda4af;border-color:rgba(240,127,141,0.36);background:rgba(240,127,141,0.1)}
 .gb.kill:hover{background:#f07f8d;color:#fff}
 
-/* --- 3-COLUMN SPATIAL COCKPIT (Left Telemetry Rail | Center Galaxy+Chat | Right Swarm Rail) --- */
-.cockpit{
-  flex:1;min-height:0;
-  display:grid;
-  grid-template-columns:clamp(242px,18vw,286px) minmax(0,1fr) clamp(256px,19.5vw,306px);
-  gap:12px;
-}
-
-.rail{
-  min-height:0;display:flex;flex-direction:column;gap:10px;overflow:hidden;
-}
-
 .rail-card{
   padding:11px 12px;display:flex;flex-direction:column;gap:8px;
 }
@@ -804,14 +792,6 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
 .log-ln.aero{color:var(--theme-1)}
 .log-ln.user{color:#8be8c2}
 
-/* Responsive graceful scaling down to 960x620 */
-@media (max-width:1180px){
-  .cockpit{grid-template-columns:236px minmax(0,1fr)}
-  .rail-right{display:none}
-  .rail-right.force-show{display:flex;position:fixed;right:14px;top:66px;bottom:14px;width:276px;z-index:20}
-  .swarm-toggle-btn{display:inline-block}
-  .seg button{padding:3px 6px;font-size:9px}
-}
 @media (prefers-reduced-motion:reduce){
   *,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important}
 }
@@ -820,6 +800,236 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
 ::-webkit-scrollbar-track{background:transparent}
 ::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.16);border-radius:3px}
 ::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,0.30)}
+/* --------------------------------------------------------------------------
+   GALAXY WAR ROOM :: edge-mounted spatial HUD
+   Stage geometry is CSS pixels inside the Win32 work area, not screen pixels.
+   Only the composer owns a translucent panel. No full-height column surfaces.
+   -------------------------------------------------------------------------- */
+#war{
+  --margin:clamp(16px,2.25vw,44px);
+  --rail-w:clamp(184px,16.3vw,264px);
+  --rail-gap:clamp(16px,2vw,34px);
+  --header-h:68px;
+  --chat-h:clamp(152px,22vh,218px);
+  border:none;border-radius:0;background:#02040a;box-shadow:none;
+}
+#war.show{animation:none}
+#gl,#gl-fallback{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none;display:block}
+#gl-fallback{display:none}
+#war::after{content:"";position:absolute;inset:0;pointer-events:none;z-index:1;
+  background:linear-gradient(90deg,rgba(2,4,10,.54),transparent 27%,transparent 73%,rgba(2,4,10,.54)),
+  linear-gradient(180deg,rgba(2,4,10,.74),transparent 17%,transparent 80%,rgba(2,4,10,.32))}
+.hud-shell{position:absolute;inset:0;display:block;padding:0;gap:0;z-index:2;pointer-events:none}
+.hud-shell button,.hud-shell input,.hud-shell details,.rail,.chat-deck,.galaxy-hero{pointer-events:auto}
+.top{
+  position:absolute;top:0;left:var(--margin);right:var(--margin);height:var(--header-h);
+  padding:0 0 1px;gap:13px;z-index:10;border:0;border-radius:0;
+  border-bottom:1px solid rgba(145,167,204,.19);background:transparent;box-shadow:none;
+  pointer-events:auto;
+}
+.top-left,.top-right{gap:9px;overflow:visible}
+.top-left{min-width:0;flex:1;overflow:hidden}
+.brand{gap:10px;letter-spacing:2px;font:800 14px/1 var(--mono)}
+.brand-mark{color:var(--theme-1);width:34px;height:34px;display:block;filter:drop-shadow(0 0 6px color-mix(in srgb,var(--theme-1) 44%,transparent))}
+.brand-mark svg{width:100%;height:100%}
+.brand small{display:block;margin-top:6px;color:var(--ink3);font:600 8px/1 var(--mono);letter-spacing:1.8px}
+.chip,.mode-chip{border:none;border-radius:3px;background:transparent;font-size:10px;padding:6px 8px;color:var(--ink2)}
+.mode-chip{background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--accent);border:1px solid color-mix(in srgb,var(--accent) 35%,transparent);letter-spacing:.6px}
+.chip.prov{max-width:190px;color:var(--ink2);text-overflow:ellipsis}
+.chip.mic-pick{border:1px solid rgba(140,160,190,.23);border-radius:5px;color:var(--ink2);padding:6px;cursor:pointer}
+.chip.mic-pick.bad{color:#fda4af;border-color:#fda4af}
+.theme-dots{padding:4px 7px;border:0;background:none;gap:8px}
+.t-dot{width:10px;height:10px;border-width:1px}
+.gb{font:600 11px var(--sans);padding:7px 10px;border-radius:5px;background:rgba(8,14,25,.55);border-color:rgba(155,177,212,.17);color:#d2dbe9}
+.gb.live{color:#a4e8d0}
+.gb.kill{width:29px;padding:7px 0}
+.settings{position:relative;flex:none}
+.settings summary{list-style:none;cursor:pointer;display:flex;gap:5px;align-items:center}
+.settings summary::-webkit-details-marker{display:none}
+.settings[open] summary{border-color:var(--theme-1)}
+.settings-panel{position:absolute;right:0;top:calc(100% + 12px);width:300px;padding:16px;display:flex;flex-direction:column;gap:12px;
+  background:rgba(7,11,21,.98);border:1px solid rgba(151,176,214,.25);border-radius:9px;box-shadow:0 12px 34px #0009;pointer-events:auto}
+.settings-panel .seg{justify-content:space-between;border-radius:5px;padding:3px;white-space:normal}
+.settings-panel .seg button{padding:7px 8px;font-size:10px;border-radius:3px;white-space:nowrap}
+.settings-label{font:600 10px var(--mono);letter-spacing:1px;text-transform:uppercase;color:var(--ink2)}
+.settings-panel .op-wrap{border-radius:5px;justify-content:space-between;padding:9px;font-size:11px}
+.settings-panel .op-wrap input[type=range]{flex:1}
+.settings-key{display:flex;gap:6px}
+.settings-key .key,.settings-key .key:focus{width:0;min-width:0;flex:1;height:35px;border-radius:4px}
+.mic-menu{width:min(340px,calc(100vw - 24px));min-width:0;max-height:calc(100vh - 98px);overflow:auto;border-radius:8px;background:#070c17;border-color:#29374c;box-shadow:0 12px 28px #0009}
+.mic-opt{font-size:12px;white-space:normal;line-height:1.4}
+
+/* Edge rail groups sit on the void. Their borders are hairlines, never large glass rectangles. */
+.workspace{position:absolute;left:var(--margin);right:var(--margin);top:calc(var(--header-h) + 19px);bottom:var(--margin);pointer-events:none}
+.rail{position:absolute;top:0;bottom:0;width:var(--rail-w);display:flex;flex-direction:column;gap:24px;min-height:0;overflow-y:auto;overflow-x:hidden;scrollbar-gutter:stable}
+.rail-left{left:0}
+.rail-right{right:0;gap:12px}
+.rail .glass{background:none;border:0;border-top:1px solid rgba(159,178,209,.18);border-radius:0;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}
+.rail-card,.swarm-wrap,.log-card{padding:11px 0 0;gap:11px;min-width:0}
+.card-h{min-height:15px;gap:4px}
+.card-title{font:700 10px var(--mono);letter-spacing:1.1px;color:#a1adbf}
+.card-meta{font:600 9px var(--mono);letter-spacing:.3px;text-align:right;white-space:nowrap}
+.clock-readout{font:300 clamp(28px,2.8vw,42px)/1.04 var(--sans);font-variant-numeric:tabular-nums;letter-spacing:-.8px;text-shadow:none;color:#f4f7ff}
+.clock-date{font:500 10px var(--mono);color:#a5b1c6;letter-spacing:.8px;margin-top:-5px}
+.tel-grid{display:flex;gap:18px;margin:0}
+.tel-cell{padding:0;background:none;border:none;border-radius:0;min-width:0;flex:1;gap:4px}
+.tel-lbl{color:#7e8da5;font-size:9px}
+.tel-val{font:600 11px var(--sans);color:#d4ddeb}
+.deck-media{flex:none}
+.deck-media.playing{border-top-color:color-mix(in srgb,var(--song-c1) 45%,transparent);background:linear-gradient(130deg,color-mix(in srgb,var(--song-c1) 10%,transparent),transparent 75%)}
+.dm-row{gap:10px}
+.dm-art{width:45px;height:45px;border-radius:5px;background:#0b111f;border:1px solid #25324a}
+.dm-title{font:600 12px var(--sans)}
+.dm-artist{font:500 11px/1.25 var(--sans);color:#9aa8bf}
+.dm-btns{gap:3px}
+.dm-transport{gap:7px}
+.dm-transport .t-btn{background:transparent;border:1px solid #263347;color:#c6d1e6}
+.dm-transport .t-btn.play{background:#d6dfed;color:#07101b;box-shadow:none}
+.dm-transport .t-btn:hover{background:var(--accent);color:#080d15}
+.quick-grid{grid-template-columns:1fr;gap:3px}
+.q-btn{background:transparent;border:0;border-radius:3px;padding:8px 6px 8px 0;font-size:12px;color:#c2cde0;text-align:left;white-space:normal}
+.q-btn::after{content:"↗";float:right;color:#586781;font-size:12px}
+.q-btn:hover{transform:none;background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.sidebar-timers{border:0;border-left:1px solid #31405c;border-radius:0;padding:7px 7px 7px 10px;background:none;white-space:normal;line-height:1.5;color:#8796b1}
+.sidebar-timers.has-timer{background:color-mix(in srgb,var(--st-act) 8%,transparent)}
+.swarm-wrap{flex:0 1 auto;overflow:hidden;min-height:0}
+.agent-stack{gap:7px;min-height:0;overflow:auto}
+.ag{flex:none;min-height:60px;max-height:none;display:grid;grid-template-rows:20px auto auto;gap:3px;padding:7px 8px 6px;
+  border:1px solid rgba(151,173,210,.15);border-left:2px solid color-mix(in srgb,var(--agc) 75%,transparent);
+  border-radius:4px;background:linear-gradient(105deg,color-mix(in srgb,var(--agc) 5%,#060b15),rgba(7,11,20,.46));box-shadow:none}
+.ag.active{border-color:color-mix(in srgb,var(--agc) 58%,#253551);background:linear-gradient(110deg,color-mix(in srgb,var(--agc) 14%,#060b15),rgba(7,11,20,.65));box-shadow:none}
+.ag-h{gap:5px}
+.ag-h-left{gap:7px}
+.ag-n{font:700 11px var(--mono);letter-spacing:.6px}
+.ag-t{font-size:10px;line-height:1.15;padding-left:25px;color:#9eacc1}
+.ag-m{font-size:9px;padding-left:25px;color:#7486a1;gap:6px}
+.mono{width:17px;height:17px;border-radius:3px;background:transparent!important;color:var(--agc);border:1px solid color-mix(in srgb,var(--agc) 50%,transparent);font-size:9px}
+.st{background:none;font:600 8px var(--mono);color:#a1aec1;padding:2px 0;letter-spacing:.1px}
+.st::before{content:"";display:inline-block;width:5px;height:5px;border-radius:50%;background:#65748b;margin-right:4px}
+.st.on{color:var(--agc);background:none}
+.st.on::before{background:var(--agc);box-shadow:0 0 7px var(--agc)}
+.spark{height:2px;background:#253047}
+.rail-right.swarm-hidden .swarm-wrap{display:none}
+.log-card{height:clamp(150px,25vh,280px);flex:none;gap:8px}
+.log{font-size:11px;border-radius:5px;line-height:1.5;background:rgba(7,12,21,.88);border-color:#26334a}
+.log-ln{margin-bottom:3px}
+
+/* Center column is positioned independently of the side rails. Its measured hero bounds
+   determine camera framing in WebGL, guaranteeing the projection clears the composer. */
+.center-col{position:absolute;top:0;bottom:0;left:calc(var(--rail-w) + var(--rail-gap));right:calc(var(--rail-w) + var(--rail-gap));display:block;pointer-events:none;transition:right .28s var(--spring)}
+#war.right-collapsed .center-col{right:0}
+.galaxy-hero{position:absolute;inset:0 0 calc(var(--chat-h) + 16px);padding:0;display:block;outline:none;transition:bottom .35s var(--spring);pointer-events:auto;cursor:pointer}
+.galaxy-title-block{position:absolute;top:3px;left:0;right:0;gap:8px}
+.galaxy-spaced{display:flex;align-items:center;gap:10px;letter-spacing:3px;font:600 11px var(--mono);color:#c8d4e6;text-shadow:none;padding:0}
+.galaxy-spaced span{height:1px;width:23px;background:linear-gradient(90deg,transparent,#7189ad)}
+.galaxy-spaced span:last-child{transform:rotate(180deg)}
+.galaxy-pill-status{padding:5px 10px;background:rgba(3,7,15,.53);border-radius:4px;backdrop-filter:none;border-color:color-mix(in srgb,var(--accent) 32%,transparent);box-shadow:none}
+.voice-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+#av-status{font-size:11px;letter-spacing:1.6px}
+.galaxy-live-caption{position:absolute;bottom:1px;left:50%;transform:translateX(-50%);width:max-content;max-width:98%;border:0;border-radius:3px;background:rgba(2,4,10,.46);backdrop-filter:none;padding:5px 10px}
+#av-sub{font-size:12px;color:#b5c2d8;line-height:1.3}
+.core-mark{width:18px;height:18px;position:absolute;top:50%;border:1px solid #49607b;border-top:none;opacity:.6;transform:translateY(-50%) rotate(45deg)}
+.core-mark.left{left:8px;border-right:none;border-bottom:none;border-top:1px solid #49607b}
+.core-mark.right{right:8px;border-left:none;border-bottom:none;border-top:1px solid #49607b}
+.chat-deck{position:absolute;bottom:0;left:0;right:0;height:var(--chat-h);display:flex;overflow:hidden;border-radius:10px;
+  border:1px solid rgba(138,164,202,.23);background:rgba(7,12,23,.86);backdrop-filter:blur(14px);box-shadow:0 18px 45px #0006;
+  transition:height .35s var(--spring)}
+.chat-head{height:39px;padding:0 12px;gap:7px}
+.chat-title{font-size:12px;font-weight:600}
+.chat-head-left{gap:7px}
+.chat-head-left .dot{width:5px;height:5px}
+.chat-head-actions{gap:4px}
+.route-pill{font-size:9px;padding:2px 5px;border:0;background:transparent;color:#8999b4}
+.h-btn{font:600 10px var(--sans);padding:5px 7px;border-radius:4px;background:transparent;border-color:transparent;color:#aab9d1;white-space:nowrap}
+.h-btn:hover{border-color:#32435e;background:#121d2f}
+.h-btn.on{border-color:color-mix(in srgb,var(--accent) 35%,transparent);background:color-mix(in srgb,var(--accent) 9%,transparent)}
+.swarm-toggle-btn{display:inline-block}
+.chat-feed{padding:9px 12px;gap:9px;overscroll-behavior:contain;overflow-anchor:auto}
+.chat-empty{margin:auto;text-align:center;max-width:none;padding:3px 0;background:none;border:0;border-radius:0}
+.chat-empty h3{display:none}
+.chat-empty p{font:400 12px/1.2 var(--sans);color:#a2b1c9;margin:0 0 9px}
+.empty-chips{gap:5px}
+.empty-chip{font-size:11px;padding:4px 8px;border-radius:4px;border-color:#29384e;background:#0b1526}
+.msg{animation:none;max-width:96%}
+.msg.assistant{max-width:100%}
+.msg-meta{flex-wrap:wrap}
+.msg-bubble{padding:8px 12px;font-size:13px}
+.msg.assistant .msg-bubble{background:none;border:none;padding:4px 4px 8px}
+.msg.user .msg-bubble{background:#17233a;border-color:#2d405e;border-radius:9px 9px 3px 9px}
+.cmd-dock{padding:8px 10px;gap:7px;background:none;border-top-color:rgba(153,175,211,.16)}
+.inp{border-radius:6px;height:36px;background:#080f1d;border-color:#25334a;padding:0 11px;font-size:12px}
+.mic-btn,.send{height:36px;border-radius:6px;padding:0 11px;font-size:10px}
+.send{background:var(--theme-1);color:#050910;min-width:61px}
+.center-col.chat-expanded{--chat-h:clamp(300px,55vh,650px)}
+.center-col.chat-expanded .galaxy-hero{inset:0 0 calc(var(--chat-h) + 16px)}
+.center-col.chat-expanded .galaxy-live-caption{display:block}
+.center-col.chat-expanded .chat-deck{background:rgba(7,12,23,.94)}
+.center-col.chat-expanded .chat-empty h3{display:block;font-size:16px;margin:12px 0 8px}
+
+/* CSS work area breakpoints, including DPI-scaled laptop dimensions. */
+@media(max-width:1500px){
+  #war{--header-h:62px}
+  .top-left,.top-right{gap:5px}
+  .top .chip{padding:5px}
+  .brand{font-size:13px;gap:7px}
+  .brand small{font-size:7px;letter-spacing:1.2px}
+  .gb{padding:6px 8px;font-size:10.5px}
+  .chip.prov{max-width:124px}
+  .rail{gap:19px}.rail-right{gap:11px}
+  .quick-grid{grid-template-columns:1fr 1fr;gap:4px 7px}
+  .q-btn{font-size:11px;line-height:1.35}
+  .q-btn::after{display:none}
+}
+@media(max-width:1120px){
+  #war{--rail-w:172px;--rail-gap:15px;--header-h:58px;--margin:16px}
+  .top{gap:6px}
+  .top-left,.top-right{gap:3px}
+  .brand-mark{width:29px;height:29px}
+  .brand small{font-size:7px;letter-spacing:.6px}
+  .mode-chip{font-size:9px;padding:4px 5px}
+  .top .chip{font-size:9px;padding:4px 3px}
+  .chip.prov{max-width:96px}
+  .theme-dots{gap:6px;padding:3px 5px}
+  .gb{padding:6px 6px;font-size:10px}
+  .gb#btn-ghost{display:none}
+  .chat-head{padding:0 8px}
+  .chat-head-left{gap:4px}
+  .route-pill{max-width:60px}
+  .chat-head-actions{gap:1px}
+  .h-btn{padding:4px 5px;font-size:10px}
+  .card-title{font-size:9px;letter-spacing:.7px}
+  .card-meta{font-size:8px}
+  .tel-grid{gap:9px}
+  .ag{padding:6px}.ag-n{font-size:10px}.ag-t,.ag-m{padding-left:22px}.st{font-size:7.5px}
+  .dm-art{width:37px;height:37px}
+  .dm-transport{gap:4px}
+  .dm-transport .t-btn{width:23px;height:23px}
+  .dm-transport .t-btn.play{width:26px;height:26px}
+}
+@media(max-height:800px){
+  .workspace{top:calc(var(--header-h) + 12px)}
+  .rail{gap:14px}.rail-right{gap:10px}
+  .rail-card,.swarm-wrap,.log-card{padding-top:9px;gap:8px}
+  .agent-stack{gap:5px}
+  .ag{min-height:54px;padding-top:5px;padding-bottom:5px;gap:2px;grid-template-rows:17px auto auto}
+  .quick-grid{grid-template-columns:1fr 1fr}
+  .q-btn{padding:5px 2px;font-size:11px}
+  .clock-readout{font-size:30px}
+  .chat-head{height:33px}
+  .cmd-dock{padding:6px 8px}
+  .chat-feed{padding:7px 9px}
+  .chat-empty p{margin-bottom:6px}
+  .chat-empty .empty-chip{font-size:10px;padding:4px 6px}
+}
+@media(max-height:660px){
+  .rail{gap:10px}.rail-right{gap:8px}
+  .clock-readout{font-size:27px}
+  .dm-art{width:35px;height:35px}
+  .sidebar-timers{font-size:9px;padding:4px 6px}
+  .ag{min-height:52px}
+  .galaxy-title-block{gap:5px}
+}
+
 </style>
 </head>
 <body data-theme="astral">
@@ -912,21 +1122,21 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
      ========================================================================= -->
 <div id="war">
   <!-- Full-Viewport Living WebGL Galaxy Sphere + Swirling Nebula + Holographic Rings -->
-  <canvas id="gl"></canvas>
-  <div id="nogl">WebGL unavailable</div>
+  <canvas id="gl" aria-hidden="true"></canvas>
+  <canvas id="gl-fallback" aria-label="Galaxy visualization"></canvas>
 
   <div class="hud-shell">
     <!-- TOP FLOATING FROSTED HEADER STRIP -->
-    <header class="glass top">
+    <header class="top">
       <div class="top-left">
         <div class="brand">
-          <div class="star-dot"></div>
-          <span>AERO OS</span>
+          <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32" fill="none"><circle cx="16" cy="16" r="11" stroke="currentColor" stroke-opacity=".5"/><ellipse cx="16" cy="16" rx="15" ry="6" transform="rotate(-35 16 16)" stroke="currentColor"/><path d="M16 10v12m-6-6h12" stroke="currentColor" stroke-width="1.2"/><circle cx="16" cy="16" r="2.4" fill="currentColor"/></svg></span>
+          <span>AERO OS <small>GALAXY WAR ROOM</small></span>
         </div>
         <span class="mode-chip" id="mode-chip">STANDBY</span>
         <span class="chip prov" id="provider">GROQ // AUTO</span>
         <span class="chip">LAT <b id="lat">--</b></span>
-        <span class="chip mic-pick" id="micchip" title="Click to choose microphone" onclick="toggleMicMenu(event)">MIC <span class="meter"><i id="meter"></i></span></span>
+        <button class="chip mic-pick" id="micchip" title="Click to choose microphone" onclick="toggleMicMenu(event)">MIC <span class="meter"><i id="meter"></i></span></button>
         <span class="chip">UP <b id="up">0:00</b></span>
       </div>
 
@@ -937,6 +1147,10 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
           <button class="t-dot" data-theme-btn="amethyst" style="background:#c084fc;color:#c084fc" title="Stellar Amethyst" onclick="setGalaxyTheme('amethyst')"></button>
           <button class="t-dot" data-theme-btn="horizon" style="background:#6ea8fe;color:#6ea8fe" title="Deep Horizon" onclick="setGalaxyTheme('horizon')"></button>
         </div>
+        <details class="settings" id="settings">
+          <summary class="gb" title="Voice persona, opacity and API credentials">Settings <span aria-hidden="true">&#8964;</span></summary>
+          <div class="settings-panel">
+            <div class="settings-label">Voice persona</div>
         <div class="seg" id="persona-seg" title="Voice Persona">
           <button data-persona="miss_minutes" class="active" onclick="setPersona('miss_minutes')">Miss Minutes</button>
           <button data-persona="jarvis" onclick="setPersona('jarvis')">Jarvis</button>
@@ -948,6 +1162,11 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
           <input id="opacity-slider" type="range" min="35" max="95" value="88" oninput="onOpacitySlide(this.value)">
           <span id="opacity-val">88%</span>
         </label>
+            <div class="settings-label">Provider key</div>
+            <div class="settings-key"><input class="key" id="key" type="password" autocomplete="off" aria-label="Provider API key" placeholder="gsk_ / AIza key" onkeydown="if(event.key==='Enter')saveKey()"><button class="h-btn" onclick="saveKey()">Save</button></div>
+            <button class="h-btn" id="btn-ghost-settings" onclick="api('toggle_ghost')">Toggle ghost mode</button>
+          </div>
+        </details>
         <button class="gb" id="btn-ghost" title="Toggle Ghost Click-Through (Alt+G)" onclick="api('toggle_ghost')">Ghost</button>
         <button class="gb live" title="Live Listening (Alt+A)" onclick="activateLive()">Live</button>
         <button class="gb warn" title="Standby (Alt+S)" onclick="enterStandby()">Standby</button>
@@ -956,13 +1175,13 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
       </div>
     </header>
 
-    <!-- 3-COLUMN SPATIAL GALAXY COCKPIT -->
-    <div class="cockpit">
+    <!-- Free-standing edge modules; the central stage owns its own canvas region. -->
+    <div class="workspace">
       <!-- LEFT RAIL: TELEMETRY + MEDIA SYNC + QUICK ACTIONS -->
       <aside class="rail rail-left">
         <div class="glass rail-card">
           <div class="card-h">
-            <span class="card-title">01 // Telemetry</span>
+            <span class="card-title">System telemetry</span>
             <span class="card-meta" id="tel-state">ONLINE</span>
           </div>
           <div class="clock-readout" id="hud-clock">00:00:00</div>
@@ -981,12 +1200,12 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
 
         <div class="glass rail-card deck-media" id="deck-media">
           <div class="card-h">
-            <span class="card-title">02 // Audio Sync</span>
+            <span class="card-title">Now playing</span>
             <span class="card-meta" id="dm-state">IDLE</span>
           </div>
           <div class="dm-row">
             <div class="dm-art">
-              <img id="dm-art-img" alt="">
+              <img id="dm-art-img" alt="" onerror="this.style.display='none';document.getElementById('dm-art-fb').style.display='inline';">
               <span id="dm-art-fb" style="color:var(--accent);font-size:15px">&#9835;</span>
             </div>
             <div class="dm-info">
@@ -1004,10 +1223,10 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
           </div>
         </div>
 
-        <div class="glass rail-card" style="flex:1;justify-content:space-between">
+        <div class="glass rail-card quick-card">
           <div style="display:flex;flex-direction:column;gap:8px">
             <div class="card-h">
-              <span class="card-title">03 // Quick Launch</span>
+              <span class="card-title">Quick actions</span>
               <span class="card-meta">OS OPS</span>
             </div>
             <div class="quick-grid">
@@ -1026,14 +1245,14 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
       <!-- CENTER COLUMN: UNOBSTRUCTED GALAXY STAGE + FLOATING CONVERSATION DECK -->
       <main class="center-col" id="center-col">
         <!-- // GALAXY CORE :: Transparent Window Over the Living 3D Sphere & Holographic Projection Base -->
-        <section class="galaxy-hero" onclick="activateLive()" title="Click to start live voice listening">
+        <section class="galaxy-hero" onclick="activateLive()" tabindex="0" role="button" aria-label="Activate live voice" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();activateLive()}" title="Click to start live voice listening">
           <div class="galaxy-title-block">
-            <div class="galaxy-spaced">A &#183; E &#183; R &#183; O</div>
+            <div class="galaxy-spaced"><span></span> GALAXY CORE <span></span></div>
             <div class="galaxy-pill-status">
-              <span id="av-status">STANDBY</span>
+              <i class="voice-dot"></i><span id="av-status">STANDBY</span>
             </div>
           </div>
-          <div class="galaxy-live-caption">
+          <div class="core-mark left" aria-hidden="true"></div><div class="core-mark right" aria-hidden="true"></div><div class="galaxy-live-caption">
             <div id="av-sub">Say 'Hey Aero' or press Alt+A</div>
           </div>
         </section>
@@ -1043,27 +1262,26 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
           <div class="chat-head">
             <div class="chat-head-left">
               <span class="dot"></span>
-              <span class="chat-title">Neural Dialogue</span>
+              <span class="chat-title">Conversation</span>
               <span class="route-pill" id="route-txt">idle</span>
             </div>
             <div class="chat-head-actions">
-              <button class="h-btn" id="btn-chat-expand" onclick="toggleChatHeight()" title="Toggle full-height chat vs galaxy view">Expand Chat</button>
-              <button class="h-btn swarm-toggle-btn" id="btn-swarm-drawer" onclick="toggleSwarmDrawer()" title="Show / Hide Agent Swarm">Swarm</button>
+              <button class="h-btn" id="btn-chat-expand" onclick="toggleChatHeight()" title="Toggle full-height chat vs galaxy view">Expand <span aria-hidden="true">&#8599;</span></button>
+              <button class="h-btn swarm-toggle-btn on" id="btn-swarm-drawer" aria-pressed="true" onclick="toggleSwarmDrawer()" title="Show / Hide Agent Swarm">Swarm</button>
               <button class="h-btn" onclick="api('reset_chat')">New Chat</button>
-              <button class="h-btn" id="btn-logs" onclick="toggleLogsDrawer()">Logs</button>
+              <button class="h-btn" id="btn-logs" aria-pressed="false" onclick="toggleLogsDrawer()">Logs</button>
             </div>
           </div>
 
           <div class="chat-shell">
             <div class="chat-feed" id="chat-feed">
               <div class="chat-empty" id="chat-empty">
-                <h3>Aero Galaxy Command</h3>
-                <p>Speak hands-free with Miss Minutes ("Hey Aero" / Alt+A) or press <strong>/</strong> or <strong>Ctrl+K</strong> to type right away.</p>
+                <h3>Ready when you are</h3>
+                <p>Say &ldquo;Hey Aero&rdquo; or press <strong>Alt+A</strong> to start speaking.</p>
                 <div class="empty-chips">
                   <button class="empty-chip" onclick="sendPromptChip(this.textContent)">Tile my open windows</button>
                   <button class="empty-chip" onclick="sendPromptChip(this.textContent)">What is on my screen?</button>
                   <button class="empty-chip" onclick="sendPromptChip(this.textContent)">Set a 5 minute timer</button>
-                  <button class="empty-chip" onclick="sendPromptChip(this.textContent)">Open YouTube and search lo-fi beats</button>
                 </div>
               </div>
             </div>
@@ -1071,10 +1289,9 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
           </div>
 
           <div class="cmd-dock">
-            <input class="inp" id="cmd" placeholder="Ask Aero anything or issue a Skydive task... (/ or Ctrl+K to focus, Enter to send)" onkeydown="if(event.key==='Enter')sendCmd()">
+            <input class="inp" id="cmd" aria-label="Message Aero" placeholder="Ask Aero anything... (Ctrl+K)" onkeydown="if(event.key==='Enter')sendCmd()">
             <button class="mic-btn" id="btn-mic-live" onclick="toggleMicMode()">LIVE</button>
             <button class="send" onclick="sendCmd()">SEND</button>
-            <input class="key" id="key" type="password" placeholder="gsk_ / AIza key" onkeydown="if(event.key==='Enter')saveKey()">
           </div>
         </section>
       </main>
@@ -1083,7 +1300,7 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
       <aside class="rail rail-right" id="rail-right">
         <div class="glass swarm-wrap">
           <div class="card-h">
-            <span class="card-title">04 // Agent Swarm</span>
+            <span class="card-title">Agent network</span>
             <span class="card-meta" id="swarm-active">6 READY</span>
           </div>
           <div class="agent-stack" id="agent-stack"></div>
@@ -1091,7 +1308,7 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
 
         <div class="glass log-card" id="log-card">
           <div class="card-h">
-            <span class="card-title">05 // Diagnostics Log</span>
+            <span class="card-title">Diagnostics</span>
             <button class="h-btn" style="padding:1.5px 7px;font-size:9px" onclick="toggleLogsDrawer()">Hide</button>
           </div>
           <div class="log" id="log"></div>
@@ -1121,10 +1338,10 @@ AGENTS.forEach(([n,m,c,r])=>{
          <div class="ag-h-left">
            <div class="mono" style="background:${c}">${m}</div>
            <span class="ag-n">${n}</span>
-           <span class="ag-t" id="tk-${n}">${r}</span>
          </div>
          <span class="st" id="st-${n}">IDLE</span>
        </div>
+       <div class="ag-t" id="tk-${n}">${r}</div>
        <div class="ag-m">
          <span id="rn-${n}">0 runs</span>
          <div class="spark"><i id="sp-${n}"></i></div>
@@ -1151,12 +1368,12 @@ const MODE_COL={
 let activeTheme='astral';
 let mode='STANDBY', micLevel=0, shownLevel=0, cur=[...THEMES.astral.base], curNeb=[...THEMES.astral.neb];
 let isWarOpen=false, currentMedia=null, lastStatusStr='', decodeHandle=null;
-let currentListening=false, currentGhost=false, currentOpacity=0.78, logsOpen=false, chatExpanded=false, swarmDrawerOpen=false;
+let currentListening=false, currentSpeaking=false, currentGhost=false, currentOpacity=0.78, logsOpen=false, chatExpanded=false, swarmDrawerOpen=true;
 let chatPinnedToBottom=true, logPinnedToBottom=true, lastLogSig='', hasMessages=false;
 let isHoverInputFocused=false, isDraggingIsland=false, hoverTimer=null, dragLast={x:0,y:0};
 let ptrX=0, ptrY=0;
 
-const api=(f,...a)=>{if(window.pywebview&&pywebview.api&&typeof pywebview.api[f]==='function')return pywebview.api[f](...a);};
+const api = (f, ...a) =>{if(window.pywebview&&pywebview.api&&typeof pywebview.api[f]==='function')return pywebview.api[f](...a);};
 const activateLive=()=>api('activate_listening');
 const enterStandby=()=>api('enter_standby');
 const killAero=()=>api('kill_aero');
@@ -1190,7 +1407,7 @@ function fmtTime(sec){
 }
 
 function escHtml(s){
-  return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  return String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 function isSafeImg(src){
@@ -1222,7 +1439,7 @@ function decodeText(el, target){
 }
 
 window.setLevel=v=>{
-  micLevel=Number(v)||0;
+  micLevel=Math.max(0,Math.min(1,Number(v)||0));
   const m=$('meter');
   if(m) m.style.width=Math.min(100,Math.round(micLevel*100))+'%';
 };
@@ -1280,9 +1497,10 @@ window.addEventListener('blur',()=>{
   const mm=$('mic-menu');
   if(mm) mm.classList.remove('open');
 });
-window.addEventListener('click',()=>{
+window.addEventListener('click',event=>{
   const mm=$('mic-menu');
   if(mm) mm.classList.remove('open');
+  if(!event.target.closest('.settings')) $('settings').open=false;
 });
 
 async function toggleMicMenu(e){
@@ -1293,21 +1511,21 @@ async function toggleMicMenu(e){
   const chip=$('micchip');
   if(chip){
     const r=chip.getBoundingClientRect();
-    mm.style.left=Math.max(12,Math.round(r.left))+'px';
-    mm.style.top=Math.round(r.bottom+6)+'px';
+    mm.style.left=Math.max(12,Math.min(Math.round(r.left),window.innerWidth-355))+'px';
+    mm.style.top=Math.round(r.bottom+8)+'px';
   }
   mm.innerHTML='<div class="mic-opt">Scanning microphones...</div>';
   mm.classList.add('open');
   try{
     if(window.pywebview&&pywebview.api&&typeof pywebview.api.list_mic_devices==='function'){
-      const devs=await pywebview.api.list_mic_devices();
+      const devs=await api('list_mic_devices');
       const rows=['<button class="mic-opt" onclick="pickMicDevice(-1)">Auto (Prefer Array / USB Mic)</button>'];
       (devs||[]).forEach(d=>{
         const cls=d.selected?'mic-opt sel':'mic-opt';
         rows.push(`<button class="${cls}" title="${escHtml(d.host_api)}" onclick="pickMicDevice(${Number(d.index)})">${d.selected?'&#10003; ':''}${escHtml(d.name)}</button>`);
       });
       mm.innerHTML=rows.join('');
-    }
+    }else{mm.innerHTML='<div class="mic-opt">Microphones available when Aero is connected.</div>';}
   }catch(_){
     mm.innerHTML='<div class="mic-opt">Unable to list microphones</div>';
   }
@@ -1369,7 +1587,7 @@ function handlePillClick(){
 }
 function setExpanded(x){
   show(x);
-  if(window.pywebview&&pywebview.api) pywebview.api.set_expanded(x);
+  api('set_expanded',x);
 }
 function show(x){
   isWarOpen=Boolean(x);
@@ -1387,8 +1605,13 @@ function show(x){
   } else {
     w.style.display='none';w.classList.remove('show');
     const mm=$('mic-menu');if(mm) mm.classList.remove('open');
-    if(decodeHandle){clearInterval(decodeHandle);decodeHandle=null;}
+    $('settings').open=false;
+    if(decodeHandle){clearInterval(decodeHandle);decodeHandle=null;lastStatusStr='';}
   }
+}
+
+function _syncRightRailVisibility(){
+  $('war').classList.toggle('right-collapsed', !swarmDrawerOpen && !logsOpen);
 }
 
 /* ---------- War Room Controls & Sticky Scrollback ---------- */
@@ -1406,16 +1629,20 @@ function sendPromptChip(txt){
 
 function toggleChatHeight(){
   chatExpanded=!chatExpanded;
+  const pinned=chatPinnedToBottom;
   $('center-col').classList.toggle('chat-expanded',chatExpanded);
+  $('war').classList.toggle('chat-expanded',chatExpanded);
+  if(pinned) requestAnimationFrame(()=>{if(chatPinnedToBottom) chatFeed.scrollTop=chatFeed.scrollHeight;});
   $('btn-chat-expand').classList.toggle('on',chatExpanded);
-  $('btn-chat-expand').textContent=chatExpanded?'Galaxy View':'Expand Chat';
+  $('btn-chat-expand').innerHTML=chatExpanded?'Galaxy View':'Expand <span aria-hidden="true">&#8599;</span>';
 }
 
 function toggleSwarmDrawer(){
   swarmDrawerOpen=!swarmDrawerOpen;
-  $('rail-right').classList.toggle('force-show',swarmDrawerOpen);
-  const b=$('btn-swarm-drawer');
-  if(b) b.classList.toggle('on',swarmDrawerOpen);
+  $('rail-right').classList.toggle('swarm-hidden',!swarmDrawerOpen);
+  $('btn-swarm-drawer').classList.toggle('on',swarmDrawerOpen);
+  $('btn-swarm-drawer').setAttribute('aria-pressed',String(swarmDrawerOpen));
+  _syncRightRailVisibility();
 }
 
 window.__aeroFocusInput=function(target){
@@ -1459,7 +1686,7 @@ async function saveKey(){
   i.placeholder='Checking key...';
   try{
     const res=await api('save_key',v);
-    i.placeholder=(res===false)?'Need gsk_ / AIza key':'Key saved';
+    i.placeholder=res===true?'Key saved':res===false?'Need gsk_ / AIza key':'Bridge unavailable';
   }catch(_){
     i.placeholder='Save failed';
   }
@@ -1481,24 +1708,16 @@ function toggleMicMode(){
   else activateLive();
 }
 function toggleLogsDrawer(){
-  const wasPinned=chatPinnedToBottom;
   logsOpen=!logsOpen;
   $('log-card').classList.toggle('open',logsOpen);
   $('btn-logs').classList.toggle('on',logsOpen);
-  const rr=$('rail-right');
-  if(rr&&window.innerWidth<=1180){
-    swarmDrawerOpen=logsOpen;
-    rr.classList.toggle('force-show',logsOpen);
-    const b=$('btn-swarm-drawer');if(b)b.classList.toggle('on',logsOpen);
-  }
-  if(logsOpen&&logPinnedToBottom) logEl.scrollTop=logEl.scrollHeight;
-  if(wasPinned){
-    requestAnimationFrame(()=>{chatPinnedToBottom=true;chatFeed.scrollTop=chatFeed.scrollHeight;});
-  }
+  $('btn-logs').setAttribute('aria-pressed',String(logsOpen));
+  _syncRightRailVisibility();
+  if(logsOpen&&logPinnedToBottom) requestAnimationFrame(()=>{if(logPinnedToBottom)logEl.scrollTop=logEl.scrollHeight;});
 }
 function jumpToLatest(){
   chatPinnedToBottom=true;
-  chatFeed.scrollTo({top:chatFeed.scrollHeight,behavior:'smooth'});
+  chatFeed.scrollTop=chatFeed.scrollHeight;
   $('jump-latest').classList.remove('show');
 }
 
@@ -1590,7 +1809,7 @@ function buildTraceHtml(traces){
     const sym=st==='ERROR'?'!':(st==='REJECTED'?'&#215;':'&#10003;');
     const dept=escHtml(t.dept||'AERO');
     const tool=escHtml(t.tool||'step');
-    const ms=t.ms?` &#183; ${t.ms}ms`:'';
+    const ms=t.ms?` &#183; ${escHtml(t.ms)}ms`:'';
     return `<span class="trace-pill ${cls}">${sym} ${dept} &#183; ${tool}${ms}</span>`;
   }).join('');
   const rows=traces.map(t=>{
@@ -1605,9 +1824,9 @@ function buildMsgInnerHtml(msg, activePersona){
   const isUser=msg.role==='user';
   const src=(msg.source||'voice').toUpperCase();
   const pLabel=String(activePersona||'miss_minutes').replace(/_/g,' ').toUpperCase();
-  const roleLabel=isUser?`YOU &#183; ${src}`:`AERO &#183; ${pLabel}`;
+  const roleLabel=isUser?`YOU \u00b7 ${src}`:`AERO \u00b7 ${pLabel}`;
   const modelPill=(!isUser&&msg.model)?`<span class="meta-pill">${escHtml(String(msg.model).split('/').pop().toUpperCase())}</span>`:'';
-  const latPill=(!isUser&&msg.ms)?`<span class="meta-pill">${msg.ms}ms</span>`:'';
+  const latPill=(!isUser&&msg.ms)?`<span class="meta-pill">${escHtml(msg.ms)}ms</span>`:'';
   const tracesHtml=(!isUser)?buildTraceHtml(msg.traces):'';
   const bodyHtml=isUser?escHtml(msg.text).replace(/\n/g,'<br>'):renderMarkdownSafe(msg.text);
   return `
@@ -1636,8 +1855,8 @@ function syncChatFeed(chatList, activePersona){
   let changed=false;
   for(const msg of list){
     const idStr=String(msg.id);
-    const sig=`${msg.role}|${msg.text.length}|${(msg.traces||[]).length}|${msg.ms||0}|${msg.model||''}`;
-    let node=chatFeed.querySelector(`.msg[data-msg-id="${idStr}"]`);
+    const sig=JSON.stringify([msg.role,msg.text,msg.traces,msg.ms,msg.model,msg.source,msg.ts,activePersona]);
+    let node=[...chatFeed.querySelectorAll('.msg[data-msg-id]')].find(n=>n.dataset.msgId===idStr);
     if(!node){
       node=document.createElement('div');
       node.className=`msg ${msg.role==='user'?'user':'assistant'}`;
@@ -1664,6 +1883,9 @@ window.syncStateFromPython=function(s){
     if(typeof s.expanded==='boolean' && isWarOpen!==s.expanded) show(s.expanded);
     mode=s.mode||'STANDBY';
     currentListening=Boolean(s.listening);
+    currentSpeaking=Boolean(s.speaking);
+    if(currentSpeaking&&mode==='STANDBY')mode='SPEAKING';
+    document.body.dataset.mode=mode;
     if(typeof s.opacity==='number') currentOpacity=s.opacity;
 
     applyAccentVar();
@@ -1679,7 +1901,7 @@ window.syncStateFromPython=function(s){
     currentGhost=isGhost;
 
     /* iQOO OriginOS Color-Adaptive Sync */
-    const isMediaAdaptive=hasMedia&&!isBusyTurn&&!(s.toast&&s.toast.kind==='ERROR');
+    const isMediaAdaptive=hasMedia&&!showVoiceOnPill&&!(s.toast&&s.toast.kind==='ERROR');
     islandContainer.classList.toggle('media-sync',isMediaAdaptive);
     const sc1=(hasMedia&&s.media.c1&&/^(#[0-9a-fA-F]{6}|rgb)/.test(s.media.c1))?s.media.c1:'#f2b866';
     const sc2=(hasMedia&&s.media.c2&&/^(#[0-9a-fA-F]{6}|rgb)/.test(s.media.c2))?s.media.c2:'#f08c6c';
@@ -1848,13 +2070,19 @@ window.syncStateFromPython=function(s){
       $('dm-time').textContent='0:00 / 0:00';
     }
 
+    if(hasMedia&&showVoiceOnPill){
+      $('hov-title').textContent=hasReply?s.reply_text:(hasHeard?'You: '+s.heard_text:(s.pill_text||mode));
+      $('hov-artist').textContent=s.subtitle||mode;
+    }
     /* War Room Header & Telemetry */
     $('mode-chip').textContent=mode;
     $('tel-state').textContent=mode;
-    decodeText($('av-status'),s.status_title||mode);
+    decodeText($('av-status'),mode);
     const liveCaption=(hasReply&&s.reply_text)?s.reply_text:(hasHeard?`You: "${s.heard_text}"`:(s.subtitle||"Say 'Hey Aero' or press Alt+A"));
     $('av-sub').textContent=liveCaption;
-    if(s.provider) $('provider').textContent=s.provider;
+    $('av-sub').title=liveCaption;
+    $('av-status').title=s.status_title||mode;
+    if(s.provider){$('provider').textContent=s.provider;$('provider').title=s.provider;}
     $('lat').textContent=s.latency_ms?(s.latency_ms+'ms'):'--';
     const chipMic=$('micchip');
     chipMic.className='chip mic-pick '+(s.mic_ok===false?'bad':'');
@@ -1872,6 +2100,7 @@ window.syncStateFromPython=function(s){
     $('tel-persona').textContent=persona.replace(/_/g,' ').toUpperCase();
     document.querySelectorAll('#persona-seg button').forEach(b=>b.classList.toggle('active',b.dataset.persona===persona));
     $('btn-ghost').classList.toggle('active-ghost',isGhost);
+    $('btn-ghost-settings').classList.toggle('on',isGhost);
     $('btn-mic-live').classList.toggle('live',currentListening);
     $('btn-mic-live').textContent=currentListening?'LISTENING':'LIVE';
 
@@ -1899,6 +2128,7 @@ window.syncStateFromPython=function(s){
         const st=$('st-'+n); if(!st) continue;
         st.textContent=a.status;
         $('tk-'+n).textContent=a.task||'--';
+        $('tk-'+n).title=a.task||'';
         $('rn-'+n).textContent=a.runs+(a.runs===1?' run':' runs');
         $('ms-'+n).textContent=a.last_ms?a.last_ms+'ms':'--';
         $('sp-'+n).style.width=Math.min(100,(a.last_ms||0)/20)+'%';
@@ -1941,304 +2171,394 @@ setInterval(()=>{
   if(!active && !_wasEqActive) return;
   _wasEqActive=active;
   const t=Date.now();
+  const level=isVoice?Math.max(0.12,micLevel):0.12;
   bars.forEach((b,i)=>{
-    const mult=0.32+Math.sin(t*0.008+i*1.2)*0.48;
-    b.style.height=(active?Math.round(4+mult*(7+shownLevel*20)):4)+'px';
+    const mult=0.52+Math.sin(t*0.008+i*1.2)*0.36;
+    b.style.height=(active?Math.round(4+mult*(7+level*13)):4)+'px';
   });
-  if(isWarOpen || islandContainer.classList.contains('hovered')){
+  if(!isWarOpen && islandContainer.classList.contains('hovered')){
     hovWaves.forEach((b,i)=>{
-      const mult=0.25+Math.cos(t*0.01+i*1.4)*0.48;
-      b.style.height=(active?Math.round(5+mult*(8+shownLevel*22)):5)+'px';
+      const mult=0.50+Math.cos(t*0.01+i*1.4)*0.35;
+      b.style.height=(active?Math.round(5+mult*(8+level*16)):5)+'px';
     });
   }
 },75);
 
-/* =========================================================================
-   // GALAXY CORE - FULLSCREEN COSMIC GALAXY ENGINE (WEBGL, 6,900 PARTICLES)
-   - Pass 1: Deep Nebula Void + Volumetric Core + Holographic Projection Base
-   - Pass 2: 3D Particle Sphere + Golden Memory Dust + Deep Starfield + Ring Dust
-   ========================================================================= */
-const canvas=$('gl');
-const gl=canvas.getContext('webgl',{antialias:true,alpha:true,premultipliedAlpha:false,powerPreference:'high-performance'});
-if(!gl){$('nogl').style.display='grid';}
-else{
-  const QVS=`attribute vec2 a; varying vec2 v; void main(){v=a;gl_Position=vec4(a,0.,1.);}`;
-  const QFS=`
-  precision mediump float;
-  varying vec2 v;
-  uniform vec3 uCol, uNeb;
-  uniform float uLevel, uAspect, uTime, uCenterY, uScale;
-
-  float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453);}
-  float noise(vec2 p){
-    vec2 i=floor(p), f=fract(p);
-    f=f*f*(3.-2.*f);
-    return mix(mix(hash(i),hash(i+vec2(1.,0.)),f.x),mix(hash(i+vec2(0.,1.)),hash(i+vec2(1.,1.)),f.x),f.y);
+/* --------------------------------------------------------------------------
+   // GALAXY CORE : offline procedural star volume, orbital tracks & projection
+   All geometry is generated locally. No textures, frameworks or remote assets.
+   -------------------------------------------------------------------------- */
+(()=>{
+  const canvas=$('gl'), fallback=$('gl-fallback'), hero=document.querySelector('.galaxy-hero');
+  const reduce=window.matchMedia('(prefers-reduced-motion: reduce)');
+  let seed=0x9e3779b9;
+  const rnd=()=>{seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296;};
+  const TAU=Math.PI*2;
+  const points=[],lines=[];
+  const star=(x,y,z,k,s=rnd())=>points.push(x,y,z,k,s);
+  const line=(a,b,k,s)=>lines.push(...a,k,s,...b,k,s);
+  // Wide starfield with a range of depths and brightnesses. Mostly subpixel pinpoints.
+  for(let i=0;i<820;i++) star(rnd()*2-1,rnd()*2-1,rnd(),3,rnd());
+  const fieldCount=points.length/5;
+  // A genuine volume (not a uniformly luminous shell): a porous outer layer
+  // and a sparse interior, with a gentle equatorial spiral density band.
+  for(let i=0;i<2600;i++){
+    const y=rnd()*2-1, a=rnd()*TAU, r=Math.sqrt(Math.max(0,1-y*y));
+    const rad=i<1350?.89+rnd()*.11:Math.cbrt(.045+rnd()*.955);
+    const band=.78+.22*Math.cos(a*3-y*6);
+    if(i%4===0&&rnd()>band)continue;
+    star(Math.cos(a)*r*rad,y*rad,Math.sin(a)*r*rad,0);
   }
-  float fbm(vec2 p){
-    float s=0., a=0.5;
-    for(int i=0;i<4;i++){s+=a*noise(p); p=p*2.03+vec2(1.7,9.2); a*=0.5;}
-    return s;
-  }
-
-  void main(){
-    vec2 p=v; p.x*=uAspect;
-
-    // 1. Subtle deep-space volumetric nebula backdrop
-    vec2 np=p*0.85+vec2(uTime*0.018,-uTime*0.012);
-    float n1=fbm(np);
-    float n2=fbm(np*1.7-vec2(uTime*0.02,n1));
-    float nebMask=smoothstep(0.28,0.88,n1*0.6+n2*0.55);
-    vec3 bg=vec3(0.010,0.014,0.028);
-    bg+=uNeb*nebMask*0.16;
-    bg+=uCol*smoothstep(0.52,0.95,n2)*0.08;
-
-    // 2. Centered Floating Sphere Volumetric Aura
-    vec2 sc=vec2(p.x, p.y-uCenterY)/uScale;
-    float r=length(sc);
-    float breath=1.0+0.05*sin(uTime*1.6)+uLevel*0.18;
-    float core=exp(-r*r*9.5)*(0.26+uLevel*0.55)*breath;
-    float halo=exp(-r*r*1.85)*(0.14+uLevel*0.20);
-
-    // 3. Holographic Concentric Projection Base beneath sphere (WebGL1-safe squared distances)
-    vec2 dp=vec2(p.x, (p.y-(uCenterY-0.31*uScale))*3.45)/uScale;
-    float dr=length(dp);
-    float ang=atan(dp.y,dp.x);
-    float seg1=0.68+0.32*sin(ang*18.0-uTime*1.1);
-    float seg2=0.72+0.28*cos(ang*12.0+uTime*0.85);
-    float disc=exp(-dr*dr*6.5)*(0.38+uLevel*0.32);
-    float d1=(dr-0.38)*22.0;
-    float d2=(dr-0.66)*18.0;
-    float d3=(dr-0.96)*14.0;
-    float d4=(dr-1.26)*12.0;
-    float ring1=exp(-(d1*d1))*(0.55+uLevel*0.35);
-    float ring2=exp(-(d2*d2))*(0.38+uLevel*0.24)*seg1;
-    float ring3=exp(-(d3*d3))*(0.24+uLevel*0.16)*seg2;
-    float ring4=exp(-(d4*d4))*0.12;
-
-    // Soft upward volumetric projection cone cradling the sphere
-    float beamY=smoothstep(uCenterY-0.34*uScale, uCenterY-0.02*uScale, p.y)*smoothstep(uCenterY+0.22*uScale, uCenterY-0.18*uScale, p.y);
-    float cone=exp(-abs(p.x)/(0.12*uScale+max(0.,p.y-(uCenterY-0.32*uScale))*0.65))*beamY*(0.16+uLevel*0.12);
-
-    float holo=disc+ring1+ring2+ring3+ring4+cone;
-    vec3 lightCol=mix(uCol, vec3(0.97,0.98,1.0), clamp(disc*0.7+ring1*0.45+core*0.6,0.0,0.82));
-    vec3 outCol=bg + uCol*(halo+core*0.85) + lightCol*holo*0.92;
-
-    // Gentle edge vignette for razor-sharp UI readability
-    float vig=smoothstep(1.95,0.45,length(v));
-    outCol*=mix(0.68,1.0,vig);
-    gl_FragColor=vec4(outCol, 1.0);
-  }`;
-
-  const VS=`
-  attribute vec4 aPos;
-  uniform float uTime, uLevel, uAspect, uDpr, uCenterY, uScale, uModeNum;
-  uniform vec2 uRot;
-  varying float vD, vK, vSeed;
-
-  float h(vec3 p){p=fract(p*.3183099+.1);p*=17.;return fract(p.x*p.y*p.z*(p.x+p.y+p.z));}
-  float n3(vec3 x){
-    vec3 i=floor(x),f=fract(x); f=f*f*(3.-2.*f);
-    return mix(
-      mix(mix(h(i),h(i+vec3(1,0,0)),f.x),mix(h(i+vec3(0,1,0)),h(i+vec3(1,1,0)),f.x),f.y),
-      mix(mix(h(i+vec3(0,0,1)),h(i+vec3(1,0,1)),f.x),mix(h(i+vec3(0,1,1)),h(i+vec3(1,1,1)),f.x),f.y),f.z);
-  }
-
-  void main(){
-    vec3 p=aPos.xyz; float k=aPos.w;
-    vSeed=h(p*13.7+vec3(k));
-
-    if(k>2.5 && k<3.5){
-      // Background deep-space parallax starfield
-      vec2 sp=p.xy;
-      sp.x+=uRot.x*0.035*(0.4+vSeed);
-      sp.y+=uRot.y*0.035*(0.4+vSeed);
-      gl_Position=vec4(sp, 0.9, 1.0);
-      gl_PointSize=(1.0+vSeed*1.6)*uDpr;
-      vD=0.2+0.5*sin(uTime*(1.2+vSeed*2.5)+vSeed*12.0);
-      vK=k;
-      return;
-    }
-
-    vec3 q=p;
-    float n=n3(p*2.3+vec3(0.,uTime*0.36,uTime*0.28));
-    if(k<0.5){
-      // Layer 0: Living 3D Cosmic Particle Sphere
-      float voiceWave=sin(p.y*7.5-uTime*4.2+p.x*3.0)*uLevel*0.10;
-      float r=0.86 + (n-0.5)*(0.14+uLevel*0.42) + voiceWave + uLevel*0.08;
-      q=p*r;
-    } else if(k<1.5){
-      // Layer 1: Swirling Golden/Nebula Memory Spiral Cloud
-      float spin=uTime*(0.20+uLevel*0.55+(uModeNum>1.5?0.35:0.0));
-      float cs=cos(spin), sn=sin(spin);
-      q=vec3(cs*p.x+sn*p.z, p.y+(n-0.5)*0.12, -sn*p.x+cs*p.z);
-    } else {
-      // Layer 2: Orbital Holographic Projection Ring Dust beneath sphere
-      float spin=-uTime*0.38;
-      float cs=cos(spin), sn=sin(spin);
-      q=vec3(cs*p.x+sn*p.z, p.y, -sn*p.x+cs*p.z);
-    }
-
-    float cy=cos(uRot.x), sy=sin(uRot.x);
-    q=vec3(cy*q.x+sy*q.z, q.y, -sy*q.x+cy*q.z);
-    float cx=cos(uRot.y), sx=sin(uRot.y);
-    q=vec3(q.x, cx*q.y-sx*q.z, sx*q.y+cx*q.z);
-
-    if(k>1.5 && k<2.5){
-      q.y=q.y*0.28 - 1.38;
-    }
-
-    float persp=4.2/(4.2-q.z);
-    vec2 xy=q.xy*persp*(0.24*uScale);
-    xy.x/=uAspect;
-    xy.y+=uCenterY;
-
-    gl_Position=vec4(xy, -q.z*0.08, 1.0);
-    float baseSz=(k<0.5?2.25:(k<1.5?2.55:1.95));
-    gl_PointSize=baseSz*persp*uDpr*(0.88+uLevel*0.58+vSeed*0.32);
-    vD=q.z; vK=k;
-  }`;
-
-  const FS=`
-  precision mediump float;
-  uniform vec3 uCol, uNeb, uDust;
-  uniform float uLevel;
-  varying float vD, vK, vSeed;
-
-  void main(){
-    float d=length(gl_PointCoord-0.5);
-    if(d>0.5) discard;
-    float soft=exp(-d*d*12.0)*smoothstep(0.5,0.16,d);
-
-    if(vK>2.5 && vK<3.5){
-      vec3 sc=mix(vec3(0.85,0.88,0.96), uDust, vSeed*0.55);
-      gl_FragColor=vec4(sc, soft*(0.22+0.42*clamp(vD,0.,1.)));
-      return;
-    }
-
-    float depth=clamp((vD+1.6)/3.2, 0.0, 1.0);
-    vec3 tint;
-    if(vK<0.5){
-      tint=mix(uCol*0.86, mix(uNeb*1.25, vec3(0.96,0.97,1.0), 0.45), vSeed*0.52);
-    } else if(vK<1.5){
-      tint=mix(uDust, mix(uCol, uNeb*1.3, 0.5), vSeed);
-    } else {
-      tint=mix(uCol, vec3(0.96,0.98,1.0), 0.55);
-    }
-    vec3 c=mix(tint*0.48, mix(tint*1.22, vec3(1.0), 0.30), depth);
-    float a=(vK<0.5?0.90:(vK<1.5?0.72:0.65));
-    gl_FragColor=vec4(c, soft*(0.26+0.74*depth)*a);
-  }`;
-
-  const sh=(t,s)=>{const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);
-    if(!gl.getShaderParameter(o,gl.COMPILE_STATUS))console.error(gl.getShaderInfoLog(o));return o;};
-  const prog=(v,f)=>{const p=gl.createProgram();gl.attachShader(p,sh(gl.VERTEX_SHADER,v));gl.attachShader(p,sh(gl.FRAGMENT_SHADER,f));gl.linkProgram(p);return p;};
-  const P=prog(VS,FS), Q=prog(QVS,QFS);
-
-  const R=[], g=Math.PI*(3-Math.sqrt(5));
-  const N_SPHERE=4200;
-  for(let i=0;i<N_SPHERE;i++){
-    const y=1-2*(i+.5)/N_SPHERE, r=Math.sqrt(Math.max(0,1-y*y)), t=g*i;
-    const jitter=0.95+((i*37)%19)/190;
-    R.push(Math.cos(t)*r*jitter, y*jitter, Math.sin(t)*r*jitter, 0);
-  }
+  // Curved, asymmetric filaments threaded through the sphere itself.
   for(let arm=0;arm<3;arm++){
-    const aOff=(arm*Math.PI*2)/3;
-    for(let i=0;i<500;i++){
-      const u=i/500, rad=0.88+u*1.45, theta=aOff+u*4.8+((i%11)-5)*0.07;
-      const sx=Math.cos(theta)*rad, sz=Math.sin(theta)*rad;
-      const sy=((i*17)%23-11)*0.022*(1.15-u*0.45);
-      const tilt=0.38;
-      R.push(sx, sy*Math.cos(tilt)-sz*Math.sin(tilt), sy*Math.sin(tilt)+sz*Math.cos(tilt), 1);
+    for(let i=0;i<190;i++){
+      const u=rnd(), angle=arm*TAU/3+u*4.4+(rnd()-.5)*.42;
+      const r=.18+u*.80, y=(rnd()-.5)*(.11+.23*u);
+      const x=Math.cos(angle)*r,z=Math.sin(angle)*r;
+      star(x,y*.9-z*.28,z*.96+y*.28,0,.45+rnd()*.55);
     }
   }
-  [0.92,1.55,2.22].forEach((rad,ri)=>{
-    const cntR=ri===0?140:(ri===1?180:200);
-    for(let i=0;i<cntR;i++){
-      const a=(i/cntR)*Math.PI*2;
-      R.push(Math.cos(a)*rad, 0, Math.sin(a)*rad, 2);
+  // Fine outside dust. A loosely wound spiral is clearer than oversized glowing sprites.
+  for(let arm=0;arm<3;arm++){
+    for(let i=0;i<220;i++){
+      const u=rnd(),r=.96+u*.72, a=arm*TAU/3+u*2.3+(rnd()-.5)*(.12+u*.45);
+      const h=(rnd()-.5)*(.055+u*.20),x=r*Math.cos(a),z=r*Math.sin(a);
+      star(x,h-z*.19,z*.98+h*.19,1);
     }
-  });
-  for(let i=0;i<680;i++){
-    const sx=((Math.sin(i*12.9898)*43758.5453)%1)*2-1;
-    const sy=((Math.sin(i*78.233)*29183.1234)%1)*2-1;
-    R.push(sx, sy, 0, 3);
+  }
+  // Line geometry is separate from the star cloud. Thin lines remain crisp on HiDPI.
+  const pedestal=(r,a)=>[r*Math.cos(a),-1.41,r*Math.sin(a)];
+  const orbit=(r,a,tilt)=>[r*Math.cos(a),r*Math.sin(a)*Math.sin(tilt),r*Math.sin(a)*Math.cos(tilt)];
+  for(const [r,brightness] of [[.38,.81],[.64,.48],[.92,.34],[1.17,.65],[1.39,.38],[1.64,.21]]){
+    for(let i=0;i<180;i++){
+      if((r===1.17||r===1.39)&&i%45>33)continue;
+      const a=i*TAU/180,b=(i+1)*TAU/180;
+      line(pedestal(r,a),pedestal(r,b),2,brightness);
+    }
+  }
+  for(let i=0;i<96;i++){
+    const a=i*TAU/96,major=i%8===0;
+    line(pedestal(1.45,a),pedestal(major?1.59:1.51,a),2,major?.8:.32);
+  }
+  for(let i=0;i<64;i++){
+    const a=i*TAU/64;
+    if(i%4===0)line(pedestal(.78,a),pedestal(.85,a),2,.44);
+  }
+  // Orbital tracks around the globe, with different inclinations and gaps.
+  for(const [r,tilt,alpha] of [[1.14,.32,.29],[1.27,-.21,.20],[1.43,.51,.13]]){
+    for(let i=0;i<160;i++){
+      if(i%40>31)continue;
+      line(orbit(r,i*TAU/160,tilt),orbit(r,(i+1)*TAU/160,tilt),4,alpha);
+    }
+  }
+  for(let i=0;i<100;i++){
+    const a=i*TAU/100;
+    star(...pedestal(i%3===0?1.39:.92,a),2,.50+rnd()*.5);
   }
 
-  const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(R),gl.STATIC_DRAW);
-  const cnt=R.length/4;
-  const qb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,qb);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  const VERT=`
+    precision highp float;
+    attribute vec3 aPos;
+    attribute vec2 aMeta;
+    uniform vec2 uCenter,uPointer;
+    uniform float uAspect,uRadius,uDpr,uTime,uYaw,uMode;
+    uniform mediump float uLevel;
+    varying mediump float vKind,vSeed,vDepth;
+    void main(){
+      vec3 p=aPos;
+      float k=aMeta.x,s=max(aMeta.y,0.0001);
+      vKind=k;vSeed=s;
+      if(k>2.5&&k<3.5){
+        vec2 shift=uPointer*(.009+.014*p.z);
+        gl_Position=vec4(p.xy+shift,.0,1.);
+        float s2=s*s;float s7=s2*s2*s2*s;
+        gl_PointSize=clamp((.72+1.25*s7)*uDpr,1.,3.0);
+        vDepth=.34+.27*sin(uTime*(.6+s)+s*42.);
+        return;
+      }
+      vec3 q=p;
+      float persp=1.0;
+      if(k<1.5){
+        float a=uYaw+(k>.5?uTime*.065:0.)+uPointer.x*.17;
+        float c=cos(a),n=sin(a);
+        q=vec3(c*p.x+n*p.z,p.y,-n*p.x+c*p.z);
+        float tilt=.14+uPointer.y*.10;
+        c=cos(tilt); n=sin(tilt);
+        q=vec3(q.x,c*q.y-n*q.z,n*q.y+c*q.z);
+        if(k<.5){
+          float pulse=sin(p.y*9.+p.x*3.-uTime*(2.2+uMode))*.025;
+          q*=1.+uLevel*(.045+pulse)+.009*sin(uTime*1.3);
+        }else{
+          q*=1.+.025*sin(uTime+s*12.)+uLevel*.055;
+        }
+        persp=4.8/(4.8-q.z);
+      }else if(k<2.5){
+        // The platform stays below the globe. Flatten Z into a shallow
+        // isometric plane, rather than pitching it with the globe's yaw.
+        float a=uPointer.x*.085;
+        float c=cos(a),n=sin(a);
+        q=vec3(c*p.x+n*p.z,p.y+.32*(-n*p.x+c*p.z),-n*p.x+c*p.z);
+        q.y+=uPointer.y*.035*q.z;
+        persp=1.0+.045*q.z;
+      }else{
+        q=vec3(p.x,p.y-.20*p.z,p.z);
+        float a=-.22+uPointer.x*.05,c=cos(a),n=sin(a);
+        q=vec3(c*q.x-n*q.y,n*q.x+c*q.y,q.z);
+        persp=1.0+.035*q.z;
+      }
+      vec2 pos=uCenter+vec2(q.x/uAspect,q.y)*uRadius*persp;
+      gl_Position=vec4(pos,0.,1.);
+      vDepth=clamp((q.z+1.5)/3.,0.,1.);
+      float s4=s*s*s*s;
+      float size=k<.5?(0.83+1.12*s4):(k<1.5?.65+.83*s4:1.1);
+      // Physical pixels, never a large additive sprite. The brightest few
+      // stars are sharper instead of relying on high point overlap.
+      gl_PointSize=clamp(size*uDpr*persp*(1.+.11*uLevel),1.,3.4);
+    }`;
+  const POINT_FRAG=`
+    precision mediump float;
+    uniform vec3 uColor,uNeb,uDust;
+    uniform float uLevel;
+    varying mediump float vKind,vSeed,vDepth;
+    void main(){
+      float d=length(gl_PointCoord-vec2(.5));
+      if(d>.5)discard;
+      float edge=1.-smoothstep(.21,.50,d);
+      vec3 c;float opacity;
+      float vs2=vSeed*vSeed;
+      float vs6=vs2*vs2*vs2;
+      if(vKind>2.5&&vKind<3.5){
+        c=mix(vec3(.61,.72,.9),vec3(1.,.95,.87),vSeed);
+        opacity=(.19+.53*vs2)*(.65+vDepth);
+      }else if(vKind<.5){
+        vec3 cold=mix(uNeb,vec3(.53,.72,1.),.45);
+        c=mix(cold,uColor,smoothstep(.05,.75,vSeed));
+        c=mix(c,vec3(1.,.98,.94),vs6*.75+vDepth*.18);
+        opacity=(.23+.65*vDepth)*(.65+.35*vSeed);
+      }else if(vKind<1.5){
+        c=mix(uNeb,uDust,vSeed);
+        opacity=(.13+.60*vDepth)*(.5+.5*vSeed);
+      }else{
+        c=mix(uColor,vec3(.93,.96,1.),.25);
+        opacity=.48+.34*vSeed;
+      }
+      gl_FragColor=vec4(c,edge*opacity);
+    }`;
+  const LINE_FRAG=`
+    precision mediump float;
+    uniform vec3 uColor,uNeb;
+    uniform float uLevel;
+    varying mediump float vKind,vSeed,vDepth;
+    void main(){
+      vec3 c=mix(uColor,vec3(.78,.89,1.),.2);
+      if(vKind>3.5)c=mix(c,uNeb,.6);
+      float a=vSeed*(.50+.35*vDepth+.20*uLevel);
+      gl_FragColor=vec4(c,a);
+    }`;
+  const BG_VERT=`attribute vec2 a; varying mediump vec2 v;void main(){v=a;gl_Position=vec4(a,0.,1.);}`;
+  const BG_FRAG=`
+    precision highp float;
+    varying mediump vec2 v;
+    uniform vec2 uCenter,uPointer;
+    uniform float uAspect,uRadius,uTime,uLevel;
+    uniform vec3 uColor,uNeb,uDust;
+    float hash(vec2 p){return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453123);}
+    float noise(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+      return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+    float fbm(vec2 p){float n=0.,a=.5;for(int i=0;i<4;i++){n+=a*noise(p);p=p*2.08+vec2(7.2,3.4);a*=.5;}return n;}
+    void main(){
+      vec2 screen=vec2(v.x*uAspect,v.y);
+      vec2 q=(v-uCenter)*vec2(uAspect,1.)/max(uRadius,.04);
+      vec2 n=screen*1.46+vec2(-uTime*.007,uTime*.004)+uPointer*.02;
+      float ribbon=abs(screen.y+.29*screen.x+.13);
+      float clouds=fbm(n+vec2(fbm(n*.88)*1.5,fbm(n*.71+3.)*.9));
+      float dust=fbm(n*3.6+vec2(2.0,8.0));
+      float nebula=smoothstep(.36,.83,clouds)*exp(-ribbon*ribbon*1.7);
+      vec3 bg=vec3(.0078,.0157,.0392)+uNeb*nebula*.105;
+      float d_dust=max(0.,dust-.42);
+      bg+=uDust*(d_dust*d_dust)*.15*nebula;
+      // Low-intensity atmosphere; the sphere is defined by points, not a solid bloom.
+      float rr=dot(q,q);
+      bg+=uNeb*exp(-rr*1.35)*.025;
+      bg+=uColor*exp(-rr*4.6)*(.016+.012*uLevel);
+      // A soft, narrow cone above the projection disc, below the sphere.
+      float vertical=q.y+1.41;
+      float taper=.075+max(0.,vertical)*.28;
+      float cross=q.x/taper;
+      float beam=exp(-cross*cross)*smoothstep(-.11,.09,vertical)*(1.-smoothstep(.22,1.4,vertical));
+      bg+=uColor*beam*(.044+.022*uLevel);
+      // Delicate under-light of the pedestal, not a large opaque disk.
+      vec2 disc=vec2(q.x,(q.y+1.41)*3.0);
+      bg+=uColor*exp(-dot(disc,disc)*2.8)*(.049+.025*uLevel);
+      float vignette=1.-.32*smoothstep(.4,1.65,length(v));
+      gl_FragColor=vec4(bg*vignette,1.);
+    }`;
 
-  const U=(p,n)=>gl.getUniformLocation(p,n);
-  const uP={t:U(P,'uTime'),l:U(P,'uLevel'),a:U(P,'uAspect'),d:U(P,'uDpr'),r:U(P,'uRot'),c:U(P,'uCol'),n:U(P,'uNeb'),du:U(P,'uDust'),cy:U(P,'uCenterY'),sc:U(P,'uScale'),mn:U(P,'uModeNum')};
-  const uQ={t:U(Q,'uTime'),l:U(Q,'uLevel'),a:U(Q,'uAspect'),c:U(Q,'uCol'),n:U(Q,'uNeb'),cy:U(Q,'uCenterY'),sc:U(Q,'uScale')};
-  const aP=gl.getAttribLocation(P,'aPos'), aQ=gl.getAttribLocation(Q,'a');
-
-  let W=0,H=0,yaw=0,pitch=.22,t0=performance.now(),lastNow=t0,rafId=0;
-  function resize(){
-    const d=Math.min(window.devicePixelRatio||1,2),w=Math.max(2,canvas.clientWidth*d|0),h=Math.max(2,canvas.clientHeight*d|0);
-    if(w!==W||h!==H){W=canvas.width=w;H=canvas.height=h;gl.viewport(0,0,w,h);}
-    return d;
+  let gl=null,renderer=null,ctx2d=null,raf=0,prev=0,yaw=0,spin=.11,time=0;
+  let smoothPtr=[0,0],dustColor=[...THEMES.astral.dust],frameBox=null;
+  let modeNum=0;
+  function shader(type,src){
+    const sh=gl.createShader(type);gl.shaderSource(sh,src);gl.compileShader(sh);
+    if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS)){const error=gl.getShaderInfoLog(sh);gl.deleteShader(sh);throw Error(error);}
+    return sh;
   }
+  function program(v,f){
+    const vs=shader(gl.VERTEX_SHADER,v),fs=shader(gl.FRAGMENT_SHADER,f),p=gl.createProgram();
+    gl.attachShader(p,vs);gl.attachShader(p,fs);gl.linkProgram(p);
+    gl.deleteShader(vs);gl.deleteShader(fs);
+    if(!gl.getProgramParameter(p,gl.LINK_STATUS)){const error=gl.getProgramInfoLog(p);gl.deleteProgram(p);throw Error(error);}
+    const uniforms={},attrs={};
+    for(const name of ['uCenter','uPointer','uAspect','uRadius','uDpr','uTime','uYaw','uLevel','uMode','uColor','uNeb','uDust']) uniforms[name]=gl.getUniformLocation(p,name);
+    for(const name of ['a','aPos','aMeta']) attrs[name]=gl.getAttribLocation(p,name);
+    return {p,uniforms,attrs};
+  }
+  function buffer(data){
+    const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(data),gl.STATIC_DRAW);return b;
+  }
+  function useFallback(error){
+    if(error) console.warn('Aero: using galaxy canvas fallback',error);
+    renderer=null;canvas.style.display='none';fallback.style.display='block';
+    ctx2d=fallback.getContext('2d');
+  }
+  function initialize(){
+    try{
+      gl=canvas.getContext('webgl',{alpha:false,antialias:true,depth:false,stencil:false,powerPreference:'high-performance'});
+      if(!gl)throw Error('WebGL unavailable');
+      const high=gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER,gl.HIGH_FLOAT);
+      const bg=program(BG_VERT,high&&high.precision?BG_FRAG:BG_FRAG.replace('precision highp','precision mediump'));
+      renderer={bg,point:program(VERT,POINT_FRAG),line:program(VERT,LINE_FRAG),
+        qb:buffer([-1,-1,1,-1,-1,1,1,1]),pb:buffer(points),lb:buffer(lines)};
+      canvas.style.display='block';fallback.style.display='none';
+      gl.disable(gl.DEPTH_TEST);
+    }catch(e){useFallback(e);}
+  }
+  // The context is not allocated until War Room opens; the island remains lightweight.
+  canvas.addEventListener('webglcontextlost',e=>{e.preventDefault();useFallback('context lost');});
+  canvas.addEventListener('webglcontextrestored',()=>{initialize();if(isWarOpen)window.__aeroWakeGl();});
+
+  function scene(el,dt){
+    const w=el.clientWidth,h=el.clientHeight;
+    if(w<2||h<2)return null;
+    // Bound backing resolution for 125/150% Windows scaling and integrated GPUs.
+    const dpr=Math.min(window.devicePixelRatio||1,1.8,Math.sqrt(3200000/(w*h)));
+    const W=Math.max(2,Math.round(w*dpr)),H=Math.max(2,Math.round(h*dpr));
+    if(el.width!==W||el.height!==H){el.width=W;el.height=H;}
+    const r=hero.getBoundingClientRect(),c=el.getBoundingClientRect();
+    const stageTop=r.top-c.top,stageHeight=r.height;
+    const top=stageTop+(chatExpanded?42:57),bottom=stageTop+stageHeight-29;
+    const span=Math.max(38,bottom-top);
+    // Sphere, external orbit and projection are all bounded by the hero, with
+    // the pedestal below its center, never behind the composer.
+    const radius=Math.min(span*.34,r.width*.265);
+    const target={x:r.left-c.left+r.width/2,y:top+span*.38,radius};
+    if(!frameBox)frameBox=target;
+    else for(const k of ['x','y','radius'])frameBox[k]+=(target[k]-frameBox[k])*(1-Math.exp(-dt*19));
+    return {w,h,W,H,dpr,x:frameBox.x,y:frameBox.y,radius:Math.max(8,frameBox.radius),aspect:w/h};
+  }
+  function setUniforms(obj,s){
+    gl.useProgram(obj.p);
+    const u=obj.uniforms;
+    gl.uniform2f(u.uCenter,2*s.x/s.w-1,1-2*s.y/s.h);
+    gl.uniform2fv(u.uPointer,smoothPtr);
+    gl.uniform1f(u.uAspect,s.aspect);gl.uniform1f(u.uRadius,2*s.radius/s.h);
+    gl.uniform1f(u.uDpr,s.dpr);gl.uniform1f(u.uTime,time);
+    gl.uniform1f(u.uYaw,yaw);gl.uniform1f(u.uLevel,shownLevel);gl.uniform1f(u.uMode,modeNum);
+    gl.uniform3fv(u.uColor,cur);gl.uniform3fv(u.uNeb,curNeb);gl.uniform3fv(u.uDust,dustColor);
+  }
+  function attributes(obj,buf){
+    gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.enableVertexAttribArray(obj.attrs.aPos);gl.vertexAttribPointer(obj.attrs.aPos,3,gl.FLOAT,false,20,0);
+    gl.enableVertexAttribArray(obj.attrs.aMeta);gl.vertexAttribPointer(obj.attrs.aMeta,2,gl.FLOAT,false,20,12);
+  }
+  function disableAttrs(obj){gl.disableVertexAttribArray(obj.attrs.aPos);gl.disableVertexAttribArray(obj.attrs.aMeta);}
+  function drawGl(s){
+    const r=renderer;
+    gl.viewport(0,0,s.W,s.H);
+    gl.disable(gl.BLEND);setUniforms(r.bg,s);
+    gl.bindBuffer(gl.ARRAY_BUFFER,r.qb);gl.enableVertexAttribArray(r.bg.attrs.a);gl.vertexAttribPointer(r.bg.attrs.a,2,gl.FLOAT,false,0,0);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);gl.disableVertexAttribArray(r.bg.attrs.a);
+    // Standard alpha composition keeps back-facing stars dim and foreground
+    // stars defined even where they overlap. No overexposed additive cottonball.
+    gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+    setUniforms(r.point,s);attributes(r.point,r.pb);
+    gl.drawArrays(gl.POINTS,0,fieldCount);disableAttrs(r.point);
+    setUniforms(r.line,s);attributes(r.line,r.lb);gl.drawArrays(gl.LINES,0,lines.length/5);disableAttrs(r.line);
+    setUniforms(r.point,s);attributes(r.point,r.pb);
+    gl.drawArrays(gl.POINTS,fieldCount,points.length/5-fieldCount);disableAttrs(r.point);
+  }
+  function draw2d(s){
+    const c=ctx2d;if(!c)return;
+    c.setTransform(s.W/s.w,0,0,s.H/s.h,0,0);
+    c.fillStyle='#02040a';c.fillRect(0,0,s.w,s.h);
+    const aura=c.createRadialGradient(s.x,s.y,0,s.x,s.y,s.radius*3);
+    aura.addColorStop(0,'rgba('+curNeb.map(v=>Math.floor(v*255)).join(',')+',0.14)');aura.addColorStop(1,'rgba(2,4,10,0)');
+    c.fillStyle=aura;c.fillRect(0,0,s.w,s.h);
+    const color=rgb(cur);
+    for(let i=0;i<fieldCount*5;i+=5){
+      c.fillStyle='rgba(183,203,242,'+(.13+points[i+4]*.38)+')';c.fillRect((points[i]+1)*s.w/2,(1-points[i+1])*s.h/2,.8,.8);
+    }
+    const proj=(x,y,z,k)=>{
+      if(k<1.5){const a=yaw+(k>.5?time*.065:0.)+smoothPtr[0]*.17,q=x*Math.cos(a)+z*Math.sin(a);z=-x*Math.sin(a)+z*Math.cos(a);x=q;y-=z*.14;}
+      else if(k<2.5)y+=z*.32;else y-=z*.2;
+      const p=k<1.5?4.8/(4.8-z):1+.04*z;
+      return [s.x+x*p*s.radius,s.y-y*p*s.radius,z];
+    };
+    c.strokeStyle=color;c.lineWidth=.8;
+    for(let i=0;i<lines.length;i+=10){
+      const a=proj(...lines.slice(i,i+4)),b=proj(...lines.slice(i+5,i+9));
+      c.globalAlpha=lines[i+4]*.65;c.beginPath();c.moveTo(a[0],a[1]);c.lineTo(b[0],b[1]);c.stroke();
+    }
+    for(let i=fieldCount*5;i<points.length;i+=5){
+      const [x,y,z,k,v]=points.slice(i,i+5),p=proj(x,y,z,k);
+      const dep=Math.min(1,Math.max(0,(p[2]+1.5)/3));
+      c.globalAlpha=.24+.65*dep;c.fillStyle=v>.84?'#f4f6ff':v>.30?color:rgb(curNeb);
+      const width=.6+Math.pow(v,5)*1.1;
+      c.fillRect(p[0]-width/2,p[1]-width/2,width,width);
+    }
+    c.globalAlpha=1;
+  }
+  const stateTable={
+    STANDBY:{speed:.10,number:0},
+    LISTENING:{speed:.23,number:1},
+    THINKING:{speed:.42,number:2},
+    ACTING:{speed:.62,number:3},
+    SPEAKING:{speed:.30,number:4}
+  };
   function frame(now){
-    if(!isWarOpen){rafId=0;return;}
-    rafId=requestAnimationFrame(frame);
-    const dt=Math.min(0.05,Math.max(0.001,(now-lastNow)/1000)); lastNow=now;
-    const dpr=resize(), t=(now-t0)/1000;
-
-    let tgt;
-    if(mode==='LISTENING') tgt=Math.min(1,micLevel*1.45);
-    else if(mode==='SPEAKING') tgt=.38+.34*Math.abs(Math.sin(t*9.2)*Math.sin(t*3.7+1.))+.12*Math.random();
-    else if(mode==='THINKING'||mode==='ACTING') tgt=.36+.24*Math.sin(t*6.8);
-    else tgt=.06+.035*Math.sin(t*1.4);
-    shownLevel+=(tgt-shownLevel)*(tgt>shownLevel?.36:.11);
-
-    const th=THEMES[activeTheme]||THEMES.astral;
-    const tc=modeColorArr(mode);
+    raf=0;if(!isWarOpen||document.hidden)return;
+    const dt=Math.min(.05,Math.max(.001,(now-prev)/1000));prev=now;
+    const st=stateTable[mode]||stateTable.STANDBY;
+    const motion=reduce.matches?.12:1;
+    time+=dt*motion;
+    let target=.025+.018*Math.sin(time*1.4);
+    if(mode==='LISTENING')target=.10+.86*micLevel;
+    if(mode==='SPEAKING')target=.30+.32*Math.abs(Math.sin(time*8)*Math.cos(time*3.1))+.30*micLevel;
+    if(mode==='THINKING')target=.29+.15*Math.sin(time*3.5);
+    if(mode==='ACTING')target=.44+.19*Math.sin(time*5.1);
+    const ease=(n,t,k)=>n+(t-n)*(1-Math.exp(-dt*k));
+    shownLevel=ease(shownLevel,target,target>shownLevel?12:5);
+    spin=ease(spin,st.speed,3);yaw+=spin*dt*motion;
+    modeNum=ease(modeNum,st.number,4);
+    const th=THEMES[activeTheme],tc=modeColorArr(mode);
     for(let i=0;i<3;i++){
-      cur[i]+=(tc[i]-cur[i])*.08;
-      curNeb[i]+=(th.neb[i]-curNeb[i])*.06;
+      cur[i]=ease(cur[i],tc[i],4);curNeb[i]=ease(curNeb[i],th.neb[i],3);dustColor[i]=ease(dustColor[i],th.dust[i],3);
     }
-
-    const spin=mode==='ACTING'?0.88:mode==='THINKING'?0.72:mode==='SPEAKING'?0.48:mode==='LISTENING'?0.36:0.16;
-    yaw+=spin*dt;
-    pitch=0.22+0.09*Math.sin(t*0.48)+ptrY*0.09;
-    const asp=W/H;
-    const centerY=chatExpanded?0.62:0.46;
-    const scale=chatExpanded?0.68:0.96;
-    const modeNum=(mode==='THINKING'||mode==='ACTING')?2.0:(mode==='LISTENING'||mode==='SPEAKING'?1.0:0.0);
-
-    // Pass 1: Cosmic nebula backdrop + holographic projection pedestal
-    gl.disable(gl.BLEND);
-    gl.useProgram(Q);
-    gl.bindBuffer(gl.ARRAY_BUFFER,qb);
-    gl.enableVertexAttribArray(aQ);
-    gl.vertexAttribPointer(aQ,2,gl.FLOAT,false,0,0);
-    gl.uniform1f(uQ.t,t);gl.uniform1f(uQ.l,shownLevel);gl.uniform1f(uQ.a,asp);
-    gl.uniform1f(uQ.cy,centerY);gl.uniform1f(uQ.sc,scale);
-    gl.uniform3fv(uQ.c,cur);gl.uniform3fv(uQ.n,curNeb);
-    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
-    gl.disableVertexAttribArray(aQ);
-
-    // Pass 2: Additive 3D particle galaxy sphere + golden memory cloud + stars
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
-    gl.useProgram(P);
-    gl.bindBuffer(gl.ARRAY_BUFFER,vb);
-    gl.enableVertexAttribArray(aP);
-    gl.vertexAttribPointer(aP,4,gl.FLOAT,false,0,0);
-    gl.uniform1f(uP.t,t);gl.uniform1f(uP.l,shownLevel);gl.uniform1f(uP.a,asp);gl.uniform1f(uP.d,dpr);
-    gl.uniform1f(uP.cy,centerY);gl.uniform1f(uP.sc,scale);gl.uniform1f(uP.mn,modeNum);
-    gl.uniform2f(uP.r,yaw+ptrX*0.22,pitch);
-    gl.uniform3fv(uP.c,cur);gl.uniform3fv(uP.n,curNeb);gl.uniform3fv(uP.du,th.dust);
-    gl.drawArrays(gl.POINTS,0,cnt);
-    gl.disableVertexAttribArray(aP);
+    smoothPtr[0]=ease(smoothPtr[0],reduce.matches?0:ptrX,5);
+    smoothPtr[1]=ease(smoothPtr[1],reduce.matches?0:ptrY,5);
+    const surface=renderer?canvas:fallback;
+    const s=scene(surface,dt);
+    if(s){if(renderer)drawGl(s);else draw2d(s);}
+    raf=requestAnimationFrame(frame);
   }
   window.__aeroWakeGl=function(){
-    if(!rafId){lastNow=performance.now();rafId=requestAnimationFrame(frame);}
+    if(!isWarOpen||document.hidden)return;
+    if(!renderer&&!ctx2d)initialize();
+    if(!raf){frameBox=null;prev=performance.now();raf=requestAnimationFrame(frame);}
   };
-  if(isWarOpen) window.__aeroWakeGl();
-}
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&isWarOpen)window.__aeroWakeGl();});
+  document.addEventListener('mouseleave',()=>{ptrX=0;ptrY=0;});
+  if(isWarOpen)window.__aeroWakeGl();
+})();
 </script>
 </body>
 </html>
