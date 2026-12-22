@@ -54,7 +54,7 @@ if IS_WIN:
 
 from brain import (process_directive, get_groq_key, save_groq_key, log_comms,
                    get_active_model_label, pick_stt_model, stt_candidates,
-                   report_stt_result, get_gemini_key, get_last_turn_traces,
+                   report_stt_result, stt_rate_limited, get_gemini_key, get_last_turn_traces,
                    reset_conversation, MODELS, GEMINI_BASE)
 from tools import (get_active_timers, register_timer_callback, com_thread_scope,
                    arrange_windows, execute_antigravity_tool, execute_gemini_neon_tool)
@@ -1206,11 +1206,15 @@ def is_hallucination(text: str, segments=None) -> bool:
         return True
     if len(words) >= 6 and len(set(words)) <= int(len(words) * 0.4):
         return True
+    if re.search(r"\b([a-z0-9']+)\b(?:\s+\1\b){3,}", n):               # "No, no. No. No! No, no! No, no!"
+        return True
     if segments:
         if all((s.get("no_speech_prob") or 0) > 0.6 and (s.get("avg_logprob") or 0) < -0.8 for s in segments):
             return True
+        if all((s.get("avg_logprob") or 0) < -1.0 for s in segments):
+            return True
         if n in _SOFT_HALLUCINATIONS and any(
-            (s.get("no_speech_prob") or 0) > 0.35 or (s.get("avg_logprob") or 0) < -0.55 for s in segments
+            (s.get("no_speech_prob") or 0) > 0.35 or (s.get("avg_logprob") or 0) < -0.50 for s in segments
         ):
             return True
         if any((s.get("compression_ratio") or 0) > 2.4 for s in segments):
@@ -1250,6 +1254,9 @@ def _get_http_session():
     return sess
 
 
+_GEM_STT_COOLDOWN: dict[str, float] = {}
+
+
 def transcribe(pcm: bytes, rate: int) -> str | None:
     sess = _get_http_session()
     wav = _pcm_to_wav(pcm, rate)
@@ -1263,7 +1270,7 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
         while idx < len(queue_models):
             model = queue_models[idx]
             idx += 1
-            if not model or model in tried:
+            if not model or model in tried or "distil-whisper" in model.lower():
                 continue
             tried.add(model)
             try:
@@ -1303,7 +1310,7 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
                 fetched_extras = True
                 try:
                     for cm in stt_candidates(key):
-                        if cm and cm not in tried and cm not in queue_models:
+                        if cm and cm not in tried and cm not in queue_models and "distil-whisper" not in cm.lower():
                             queue_models.append(cm)
                 except Exception:
                     pass
@@ -1316,41 +1323,54 @@ def transcribe(pcm: bytes, rate: int) -> str | None:
     except Exception:
         gem_key = ""
     if gem_key:
-        try:
-            b64_wav = base64.b64encode(wav).decode("ascii")
-            gem_payload = {
-                "contents": [{
-                    "role": "user",
-                    "parts": [
-                        {"text": "Transcribe the spoken English audio verbatim. Output only the spoken words, or an empty string if silent."},
-                        {"inlineData": {"mimeType": "audio/wav", "data": b64_wav}},
-                    ],
-                }],
-                "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
-            }
-            r = sess.post(
-                f"{GEMINI_BASE}/models/gemini-3.5-transcribe:generateContent",
-                headers={"x-goog-api-key": gem_key, "Content-Type": "application/json"},
-                json=gem_payload,
-                timeout=8,
-            )
-            if r.status_code == 200:
-                parts = r.json()["candidates"][0]["content"].get("parts", [])
-                txt = " ".join(
-                    p.get("text", "") for p in parts
-                    if isinstance(p, dict) and not p.get("thought")
-                ).strip()
-                if txt:
-                    return None if is_hallucination(txt) else txt
-            else:
-                log_comms("STT_WARN", f"gemini-3.5-transcribe HTTP {r.status_code}: {r.text[:100]}")
-        except Exception as e:
-            log_comms("STT_ERR", f"gemini-3.5-transcribe: {e}")
+        b64_wav = base64.b64encode(wav).decode("ascii")
+        gem_payload = {
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "Transcribe the spoken English audio verbatim. Output only the spoken words, or an empty string if silent."},
+                    {"inlineData": {"mimeType": "audio/wav", "data": b64_wav}},
+                ],
+            }],
+            "generationConfig": {"temperature": 0.0, "maxOutputTokens": 256},
+        }
+        now_m = time.monotonic()
+        for g_model in ("gemini-3.5-transcribe", "gemini-flash-latest"):
+            if _GEM_STT_COOLDOWN.get(g_model, 0.0) > now_m:
+                continue
+            try:
+                r = sess.post(
+                    f"{GEMINI_BASE}/models/{g_model}:generateContent",
+                    headers={"x-goog-api-key": gem_key, "Content-Type": "application/json"},
+                    json=gem_payload,
+                    timeout=8,
+                )
+                if r.status_code == 200:
+                    j_gem = r.json() if hasattr(r, "json") else {}
+                    cands = j_gem.get("candidates") or []
+                    content_obj = (cands[0].get("content") if cands and isinstance(cands[0], dict) else None) or {}
+                    parts = content_obj.get("parts") or []
+                    if not parts:
+                        _GEM_STT_COOLDOWN[g_model] = now_m + 45.0
+                        continue
+                    txt = " ".join(
+                        p.get("text", "") for p in parts
+                        if isinstance(p, dict) and not p.get("thought")
+                    ).strip()
+                    if txt:
+                        return None if is_hallucination(txt) else txt
+                    return None
+                if r.status_code in (400, 403, 404, 429):
+                    _GEM_STT_COOLDOWN[g_model] = now_m + (300.0 if r.status_code in (404, 400) else 60.0)
+                log_comms("STT_WARN", f"{g_model} HTTP {r.status_code}: {r.text[:100]}")
+            except Exception as e:
+                _GEM_STT_COOLDOWN[g_model] = now_m + 45.0
+                log_comms("STT_ERR", f"{g_model}: {e}")
     # Offline cached faster-whisper fallback (avoids failing on Groq 429 rate limits)
     try:
         txt_local = _transcribe_local_whisper(pcm, rate)
         if txt_local:
-            return None if is_hallucination(txt_local) else txt_local
+            return txt_local
     except Exception:
         pass
     try:                                    # online web-speech fallback
@@ -1368,7 +1388,9 @@ _LOCAL_WHISPER_FAILED = False
 
 def _transcribe_local_whisper(pcm: bytes, rate: int) -> str | None:
     global _LOCAL_WHISPER_MODEL, _LOCAL_WHISPER_FAILED
-    if _LOCAL_WHISPER_FAILED or not pcm:
+    if _LOCAL_WHISPER_FAILED or not pcm or len(pcm) < 3200:
+        return None
+    if frame_rms(pcm) < 140.0:
         return None
     with _LOCAL_WHISPER_LOCK:
         if _LOCAL_WHISPER_MODEL is None and not _LOCAL_WHISPER_FAILED:
@@ -1390,8 +1412,26 @@ def _transcribe_local_whisper(pcm: bytes, rate: int) -> str | None:
             _np.linspace(0.0, 1.0, num=audio_f32.size, endpoint=False),
             audio_f32,
         ).astype(_np.float32)
-    segs, _info = model.transcribe(audio_f32, language="en", beam_size=1, vad_filter=False)
-    return " ".join(getattr(s, "text", "") for s in segs).strip() or None
+    segs_iter, _info = model.transcribe(
+        audio_f32, language="en", beam_size=1, vad_filter=True, condition_on_previous_text=False
+    )
+    segs = list(segs_iter)
+    if not segs:
+        return None
+    seg_dicts = [
+        {
+            "no_speech_prob": float(getattr(s, "no_speech_prob", 0.0) or 0.0),
+            "avg_logprob": float(getattr(s, "avg_logprob", 0.0) or 0.0),
+            "compression_ratio": float(getattr(s, "compression_ratio", 0.0) or 0.0),
+        }
+        for s in segs
+    ]
+    txt = " ".join(getattr(s, "text", "") for s in segs).strip()
+    if not txt or is_hallucination(txt, seg_dicts):
+        if txt:
+            log_comms("STT_DROP", repr(txt))
+        return None
+    return txt
 
 
 def _pcm_to_wav(pcm: bytes, rate: int) -> bytes:
@@ -1556,6 +1596,9 @@ def _condition_pcm(raw_pcm: bytes) -> bytes | None:
     rms = math.sqrt(sum(x * x for x in centered) / n)
     if peak < 700 or rms < 160:
         return None
+    # Reject isolated electrical click/crackle spikes (high crest factor with weak RMS energy)
+    if rms < 260 and (peak / max(rms, 1.0)) > 15.0:
+        return None
     # Use 98th percentile envelope so a single transient click doesn't starve soft voice gain
     sorted_abs = sorted(abs_vals)
     p98 = sorted_abs[min(n - 1, int(n * 0.98))]
@@ -1683,7 +1726,7 @@ def list_input_devices(pa=None, force: bool = False) -> list[dict]:
             elif "mme" in hal:
                 score += 28
             elif "directsound" in hal:
-                score -= 25
+                score -= 95
             if any(k in low for k in ("hands-free", "bthhfenum", "ag audio", "headset", "bluetooth", "airpods", "buds")):
                 score -= 60
             elif any(k in low for k in ("microphone array", "smart sound", "intel", "realtek", "conexant", "yeti", "shure", "rode", "elgato", "usb", "webcam", "microphone")):
@@ -1743,6 +1786,19 @@ def _select_input_device(pa) -> tuple[int | None, dict | None]:
         return None, None
     best = max(supported, key=lambda d: (d["score"], d["channels"], -d["index"]))
     return best["index"], best
+
+
+def _has_preferred_alt_mic(exclude_idx: int) -> bool:
+    """Return True if another healthy non-DirectSound/non-Bluetooth input mic is available."""
+    now = time.monotonic()
+    for d in list_input_devices():
+        if d.get("index") == exclude_idx or not d.get("supported_16k"):
+            continue
+        if _BAD_MIC_COOLDOWN.get(d["index"], 0.0) >= now:
+            continue
+        if int(d.get("score", 0) or 0) >= 80:
+            return True
+    return False
 
 
 class VoiceEngine:
@@ -1817,7 +1873,7 @@ class VoiceEngine:
                 STATE["mic_device"] = dev_name
                 log_comms("MIC", f"Bound [{dev_idx if dev_idx is not None else 'default'}] {dev_name} ({host_api}, {stream_rate}Hz/{stream_ch}ch -> 16kHz/1ch)")
                 add_log("MIC", f"Mic: {dev_name[:42]}")
-                self._loop(stream, stream_rate=stream_rate, stream_ch=stream_ch, dev_idx=dev_idx)
+                self._loop(stream, stream_rate=stream_rate, stream_ch=stream_ch, dev_idx=dev_idx, dev_info=dev_info)
                 reopen_req = self._reopen.is_set()
             except Exception as e:
                 STATE["mic_ok"] = False
@@ -1836,14 +1892,18 @@ class VoiceEngine:
                 if reopen_req and not self._stop.is_set():
                     time.sleep(0.15)
 
-    def _loop(self, stream, stream_rate: int | None = None, stream_ch: int = 1, dev_idx: int | None = None):
+    def _loop(self, stream, stream_rate: int | None = None, stream_ch: int = 1, dev_idx: int | None = None, dev_info: dict | None = None):
         pre = deque(maxlen=self.PREROLL)
         frames: list[bytes] = []
         in_speech, starts, voiced, silence, n = False, 0, 0, 0, 0
         dead_frames = 0
+        seen_audio = False
+        last_early_t = 0.0
+        voiced_rms_acc = 0.0
         sr_read = int(stream_rate or self.RATE)
         ch_read = max(1, int(stream_ch or 1))
         chunk_read = self.FRAME if sr_read == self.RATE else max(self.FRAME, int(round(sr_read * 0.03)))
+        dev_score = int((dev_info or {}).get("score", 100) or 100)
         self.floor = 300.0
         early = (
             freefall_rt.EarlyTranscriber(
@@ -1866,16 +1926,24 @@ class VoiceEngine:
             self.on_level(rms)
             speaking = self.is_speaking()
             muted = time.time() < self.mute_until
-            if stream_rate is not None and dev_idx is not None and STATE.get("mic_index") is None and not speaking and not muted:
-                if rms < 2.0:
-                    dead_frames += 1
-                    if dead_frames >= 200:
-                        _BAD_MIC_COOLDOWN[dev_idx] = time.monotonic() + 25.0
-                        log_comms("MIC_WARN", f"Device [{dev_idx}] yielded flat digital silence; switching microphone.")
-                        self.request_reopen()
-                        return
-                else:
-                    dead_frames = 0
+            if rms >= 25.0:
+                seen_audio = True
+                dead_frames = 0
+            elif (
+                stream_rate is not None
+                and dev_idx is not None
+                and STATE.get("mic_index") is None
+                and not seen_audio
+                and not speaking
+                and not muted
+            ):
+                # Never ban a working Intel SST WASAPI/MME mic just for going silent between user utterances
+                dead_frames += 1
+                if dead_frames >= 1200 and (dev_score < 80 or _has_preferred_alt_mic(dev_idx)):
+                    _BAD_MIC_COOLDOWN[dev_idx] = time.monotonic() + 25.0
+                    log_comms("MIC_WARN", f"Device [{dev_idx}] yielded flat startup silence; switching microphone.")
+                    self.request_reopen()
+                    return
             thr = max(self.SPEAK_ABS, self.floor * self.SPEAK_K) if speaking else max(self.MIN_ABS, self.floor * self.FLOOR_K)
             loud = rms > thr and not muted
 
@@ -1889,22 +1957,37 @@ class VoiceEngine:
                 starts += 1
                 if n > 20 and starts >= (self.BARGE_FRAMES if speaking else self.START_FRAMES):
                     in_speech, voiced, silence = True, starts, 0
+                    voiced_rms_acc = rms
                     frames = list(pre)[-(8 if speaking else self.PREROLL):]
                     if early is not None:
                         early.reset()
-                        for _pf in frames:
-                            early.feed(_pf, loud=True, get_audio_so_far=lambda f=frames: b"".join(f))
                     if speaking:
                         self.on_barge_in()
             else:
                 frames.append(data)
-                if early is not None and STATE.get("listening"):
-                    early.feed(data, loud=loud, get_audio_so_far=lambda f=frames: b"".join(f))
                 if loud:
-                    voiced, silence = voiced + 1, 0
+                    voiced += 1
+                    silence = 0
+                    voiced_rms_acc += rms
                 else:
                     silence += 1
+                now_m = time.monotonic()
+                if (
+                    early is not None
+                    and STATE.get("listening")
+                    and voiced >= 7
+                    and (now_m - last_early_t >= 2.5 or early._heard)
+                    and not stt_rate_limited()
+                ):
+                    prev_sc = early.started_count
+                    early.feed(data, loud=loud, get_audio_so_far=lambda f=frames: b"".join(f))
+                    if early.started_count > prev_sc:
+                        last_early_t = now_m
                 if silence >= self.END_SILENCE or len(frames) >= self.MAX_FRAMES:
+                    if len(frames) >= self.MAX_FRAMES and voiced >= int(self.MAX_FRAMES * 0.85):
+                        # Steady static/hum pinned VAD open for 15s -> raise noise floor so it recovers cleanly
+                        avg_v_rms = voiced_rms_acc / max(1, voiced)
+                        self.floor = min(2500.0, max(self.floor, avg_v_rms * 0.82))
                     keep = frames[:len(frames) - max(0, silence - 7)]      # trim silent tail, keep 210 ms
                     if voiced >= self.MIN_VOICED:
                         # Zero-wait check so PyAudio capture thread never stalls for speculative STT
@@ -1919,6 +2002,7 @@ class VoiceEngine:
                     if early is not None:
                         early.reset()
                     in_speech, starts, voiced, silence = False, 0, 0, 0
+                    voiced_rms_acc = 0.0
                     frames = []
                     pre.clear()
 

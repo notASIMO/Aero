@@ -574,40 +574,46 @@ def _adapt_output_pcm(arr: np.ndarray, src_sr: int, dst_sr: int, dst_ch: int) ->
     return np.ascontiguousarray(out, dtype=np.int16)
 
 
+_EDGE_MIXER_DEV: Optional[str] = None
+
+
+def _pick_preferred_output_name() -> tuple[str, str]:
+    """Resolve the active unmuted Windows audio output device name and routing reason."""
+    forced = os.environ.get("AERO_SPEAKER_DEVICE", "").strip().lower()
+    if forced:
+        return forced, ""
+    eps = _list_win_render_endpoints()
+    if not eps:
+        return "", ""
+    def_ep = next((e for e in eps if e["default"]), None)
+    unmuted = [e for e in eps if not e["mute"] and e["vol"] > 0.02]
+    if def_ep and not def_ep["mute"] and def_ep["vol"] > 0.02:
+        dlow = def_ep["name"].lower()
+        # If default is Bluetooth Hands-Free, prefer stereo A2DP Headphones when also active & unmuted
+        if "hands-free" in dlow:
+            base_tok = dlow.split("(")[1].split("hands-free")[0].strip() if "(" in dlow else ""
+            a2dp = next(
+                (e for e in unmuted if "headphones" in e["name"].lower() and (not base_tok or base_tok in e["name"].lower())),
+                None,
+            )
+            return (a2dp["name"] if a2dp else def_ep["name"]), ""
+        return def_ep["name"], ""
+    if unmuted:
+        # Default endpoint is muted or zero volume -> route to active unmuted speaker/headphones!
+        def _ep_rank(e):
+            nl = e["name"].lower()
+            spk = 2 if ("speaker" in nl or "realtek" in nl) else (1 if "headphones" in nl else 0)
+            return (spk, e["vol"])
+        picked_ep = max(unmuted, key=_ep_rank)
+        reason = f"default {def_ep['name']!r} muted={def_ep['mute']} vol={def_ep['vol']:.0%}" if def_ep else ""
+        return picked_ep["name"], reason
+    return "", ""
+
+
 def _pick_target_output_device(sd, req_sr: int, req_ch: int) -> tuple[Optional[int], int, int]:
     """Select an active unmuted Windows audio output device compatible with sounddevice."""
     global _LAST_AUDIO_ROUTE_LOG
-    forced = os.environ.get("AERO_SPEAKER_DEVICE", "").strip().lower()
-    eps = _list_win_render_endpoints()
-    target_name = forced
-    reason = ""
-
-    if not target_name and eps:
-        def_ep = next((e for e in eps if e["default"]), None)
-        unmuted = [e for e in eps if not e["mute"] and e["vol"] > 0.02]
-        if def_ep and not def_ep["mute"] and def_ep["vol"] > 0.02:
-            dlow = def_ep["name"].lower()
-            # If default is Bluetooth Hands-Free, prefer stereo A2DP Headphones when also active & unmuted
-            if "hands-free" in dlow:
-                base_tok = dlow.split("(")[1].split("hands-free")[0].strip() if "(" in dlow else ""
-                a2dp = next(
-                    (e for e in unmuted if "headphones" in e["name"].lower() and (not base_tok or base_tok in e["name"].lower())),
-                    None,
-                )
-                target_name = a2dp["name"] if a2dp else def_ep["name"]
-            else:
-                target_name = def_ep["name"]
-        elif unmuted:
-            # Default endpoint is muted or zero volume -> route to active unmuted speaker/headphones!
-            def _ep_rank(e):
-                nl = e["name"].lower()
-                spk = 2 if ("speaker" in nl or "realtek" in nl) else (1 if "headphones" in nl else 0)
-                return (spk, e["vol"])
-            picked_ep = max(unmuted, key=_ep_rank)
-            target_name = picked_ep["name"]
-            if def_ep:
-                reason = f"default {def_ep['name']!r} muted={def_ep['mute']} vol={def_ep['vol']:.0%}"
-
+    target_name, reason = _pick_preferred_output_name()
     if not target_name:
         return None, int(req_sr), int(req_ch)
 
@@ -900,8 +906,27 @@ def _speak_edge_tts(
     if not clean:
         return False
 
+    global _EDGE_MIXER_DEV
     if not pygame.mixer.get_init():
         pygame.mixer.init()
+    try:
+        pref_name, _ = _pick_preferred_output_name()
+        if pref_name and sys.platform == "win32":
+            import pygame._sdl2.audio as _sdl2a  # type: ignore[import-not-found]
+            out_names = list(_sdl2a.get_audio_device_names(False) or [])
+            p_low = pref_name.lower()
+            p_pre = p_low[:26]
+            matched_dev = next(
+                (n for n in out_names if p_low in n.lower() or n.lower() in p_low or (len(p_pre) >= 10 and p_pre in n.lower())),
+                None,
+            )
+            if matched_dev and matched_dev != _EDGE_MIXER_DEV:
+                pygame.mixer.quit()
+                pygame.mixer.init(devicename=matched_dev)
+                _EDGE_MIXER_DEV = matched_dev
+    except Exception:
+        if not pygame.mixer.get_init():
+            pygame.mixer.init()
 
     clauses = _split_clauses(clean)
     tmp_dir = tempfile.gettempdir()

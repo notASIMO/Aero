@@ -56,7 +56,7 @@ GEMINI_VISION_MODELS = (
 )
 NON_CHAT_MARKERS = ("whisper", "guard", "tts", "orpheus", "playai", "embed",
                     "safeguard", "compound", "prompt-guard")
-PREFERRED_STT_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3", "distil-whisper-large-v3-en")
+PREFERRED_STT_MODELS = ("whisper-large-v3-turbo", "whisper-large-v3")
 
 conversation_history: list[dict] = []
 _history_lock = threading.Lock()
@@ -297,6 +297,13 @@ class ModelRegistry:
         elif status_code >= 500:
             self.ban(model, 20.0)
 
+    def stt_all_rate_limited(self, key: str = "") -> bool:
+        """Return True when every primary Groq STT model is currently cooled down (429/ban)."""
+        with self._lock:
+            now = time.time()
+            cands = [m for m in PREFERRED_STT_MODELS if not self._all or m in self._all] or list(PREFERRED_STT_MODELS)
+            return bool(cands) and all(self._banned.get(m, 0.0) > now for m in cands)
+
     def vision_models(self, key: str) -> list[str]:
         if not key:
             return []
@@ -342,6 +349,11 @@ def stt_candidates(key: str = "") -> list[str]:
 def report_stt_result(model: str, status_code: int, retry_after: float = 30.0) -> None:
     """Record an STT HTTP status code so rate-limited/dead models rotate cleanly."""
     MODELS.report_stt_result(model, status_code, retry_after)
+
+
+def stt_rate_limited() -> bool:
+    """Return True while Groq Whisper models are sidelined on 429/ban cooldown."""
+    return MODELS.stt_all_rate_limited(get_groq_key())
 
 
 # ----------------------------------------------------------------------------

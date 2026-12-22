@@ -785,3 +785,77 @@ def test_v93_audio_routing_and_open_choice_prompt(monkeypatch):
     assert fresh_launched == [("app_control", {"action": "launch", "target": "Brave"})] and "fresh" in fresh_reply.lower()
     brain.reset_conversation()
 
+
+def test_v94_mic_silence_guard_stt_filter_and_gemini_safe(monkeypatch):
+    import array
+
+    # 1. Working mic that already saw audio NEVER gets blacklisted during long quiet pauses
+    monkeypatch.setattr(main, "_BAD_MIC_COOLDOWN", {})
+    silent_frame = b"\x00\x00" * 480
+    loud_frame = array.array("h", [1200] * 480).tobytes()
+    frames = [silent_frame] * 12 + [loud_frame] * 3 + [silent_frame] * 320
+
+    class _EOFStream:
+        def __init__(self, f):
+            self._it = iter(f)
+
+        def read(self, n, exception_on_overflow=False):
+            try:
+                return next(self._it)
+            except StopIteration:
+                raise EOFError
+
+    eng = main.VoiceEngine(lambda *_: None, lambda: False, lambda: None, lambda *_: None)
+    try:
+        eng._loop(_EOFStream(frames), stream_rate=16000, stream_ch=1, dev_idx=18, dev_info={"score": 180})
+    except EOFError:
+        pass
+    assert 18 not in main._BAD_MIC_COOLDOWN
+    assert not eng._reopen.is_set()
+
+    # 2. Gemini empty/no-content candidate does NOT crash transcribe() with KeyError 'content'
+    with monkeypatch.context() as mp:
+        mp.setattr(main, "_GEM_STT_COOLDOWN", {})
+        mp.setattr(main, "get_groq_key", lambda: "")
+        mp.setattr(main, "get_gemini_key", lambda: "AIza" + "k" * 24)
+
+        class _GemNoContent:
+            def post(self, *a, **k):
+                return _Resp(200, {"candidates": [{"finishReason": "NO_CONTENT"}]})
+
+        mp.setattr(main, "_get_http_session", lambda: _GemNoContent())
+        mp.setattr(main, "_transcribe_local_whisper", lambda p, r: None)
+        assert main.transcribe(b"\x01\x00" * 8000, 16000) is None
+
+    # 3. Repetition loop + soft hallucination filtering catches Whisper phantoms
+    assert main.is_hallucination("Do you want me to be your girlfriend?  No, no.  No.  No!  No, no!  No, no!") is True
+    assert main.is_hallucination("I'm sorry.", [{"no_speech_prob": 0.42, "avg_logprob": -0.35}]) is True
+    assert main.is_hallucination("Open Brave now", [{"no_speech_prob": 0.02, "avg_logprob": -0.15}]) is False
+
+    # 4. _transcribe_local_whisper filters segments internally with vad_filter=True + is_hallucination
+    class _FakeSeg:
+        def __init__(self, text, nsp=0.75, lp=-0.9):
+            self.text = text
+            self.no_speech_prob = nsp
+            self.avg_logprob = lp
+            self.compression_ratio = 1.2
+
+    called_kw = {}
+
+    class _FakeWhisper:
+        def transcribe(self, audio, **kw):
+            called_kw.update(kw)
+            return ([_FakeSeg("I'm sorry.", nsp=0.55, lp=-0.70)], None)
+
+    monkeypatch.setattr(main, "_LOCAL_WHISPER_MODEL", _FakeWhisper())
+    monkeypatch.setattr(main, "_LOCAL_WHISPER_FAILED", False)
+    assert main._transcribe_local_whisper(loud_frame * 8, 16000) is None
+    assert called_kw.get("vad_filter") is True and called_kw.get("condition_on_previous_text") is False
+
+    # 5. Edge mixer endpoint selection resolves unmuted Realtek Speaker over muted Headset
+    monkeypatch.setattr(voice_engine, "_list_win_render_endpoints", lambda force=False: [
+        {"name": "Headset (Poly VFree 60 Series Hands-Free)", "default": True, "vol": 0.80, "mute": True},
+        {"name": "Speaker (Realtek(R) Audio)", "default": False, "vol": 0.60, "mute": False},
+    ])
+    pref_name, reason = voice_engine._pick_preferred_output_name()
+    assert "Speaker (Realtek(R) Audio)" in pref_name and "muted=True" in reason
