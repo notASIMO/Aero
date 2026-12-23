@@ -1030,106 +1030,9 @@ input,textarea,.selectable,.chat-feed,.msg-body,.msg-body *,.log{user-select:tex
   .galaxy-title-block{gap:5px}
 }
 
-/* --------------------------------------------------------------------------
-   OPTION B :: DARWIN COSMOS LAYOUT (data-layout="cosmos")
-   Full-canvas galaxy sphere + minimal corner HUD + centered floating dock
-   -------------------------------------------------------------------------- */
-.layout-seg{
-  display:inline-flex;align-items:center;padding:2px;border-radius:6px;
-  background:rgba(8,14,25,.64);border:1px solid rgba(155,177,212,.18);
-}
-.layout-seg button{
-  border:none;background:transparent;color:#93a2bc;font:600 10.5px var(--sans);
-  padding:4px 9px;border-radius:4px;cursor:pointer;transition:all .16s;
-}
-.layout-seg button:hover{color:#fff}
-.layout-seg button.active{
-  background:color-mix(in srgb,var(--theme-1) 20%,rgba(255,255,255,.09));
-  color:#f8fafc;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--theme-1) 42%,transparent);
-}
-
-body[data-layout="cosmos"] #war{
-  --margin:clamp(18px,2.2vw,38px);
-  --header-h:58px;
-  --chat-h:clamp(148px,20.5vh,188px);
-}
-body[data-layout="cosmos"] #war::after{
-  background:
-    radial-gradient(circle at 50% 42%,transparent 34%,rgba(2,4,10,.46) 100%),
-    linear-gradient(180deg,rgba(2,4,10,.62),transparent 14%,transparent 84%,rgba(2,4,10,.44));
-}
-body[data-layout="cosmos"] .top{border-bottom-color:rgba(145,167,204,.11)}
-body[data-layout="cosmos"] .center-col{left:0;right:0}
-body[data-layout="cosmos"] .core-mark{display:none}
-body[data-layout="cosmos"] .galaxy-hero{inset:0 0 calc(var(--chat-h) + 14px)}
-body[data-layout="cosmos"] .galaxy-title-block{top:0;gap:7px}
-body[data-layout="cosmos"] .galaxy-live-caption{
-  background:rgba(3,6,14,.62);border:1px solid rgba(145,167,204,.14);border-radius:999px;padding:5px 15px;
-}
-
-/* Top-left floating corner HUD (no vertical wall) */
-body[data-layout="cosmos"] .rail-left{
-  bottom:auto;width:min(238px,21vw);gap:12px;max-height:calc(100% - var(--chat-h) - 18px);
-  overflow:auto;
-}
-body[data-layout="cosmos"] .rail-left .rail-card{
-  background:rgba(5,8,17,.58);border:1px solid rgba(151,173,210,.13);
-  border-radius:12px;padding:11px 13px;backdrop-filter:blur(14px);
-}
-body[data-layout="cosmos"] .clock-readout{font-size:clamp(26px,2.4vw,36px)}
-body[data-layout="cosmos"] .quick-grid{grid-template-columns:1fr 1fr;gap:4px}
-body[data-layout="cosmos"] .q-btn{padding:6px 7px;font-size:10.5px;border:1px solid rgba(151,173,210,.10);border-radius:6px;background:rgba(255,255,255,.02)}
-body[data-layout="cosmos"] .q-btn::after{display:none}
-body[data-layout="cosmos"] .sidebar-timers{display:none}
-
-/* Top-right floating 2-col compact agent cluster (no full-height wall) */
-body[data-layout="cosmos"] .rail-right{
-  bottom:auto;width:min(272px,23vw);gap:10px;max-height:calc(100% - var(--chat-h) - 18px);
-}
-body[data-layout="cosmos"] .rail-right .swarm-wrap{
-  background:rgba(5,8,17,.58);border:1px solid rgba(151,173,210,.13);
-  border-radius:12px;padding:11px 12px;backdrop-filter:blur(14px);
-}
-body[data-layout="cosmos"] .agent-stack{
-  display:grid;grid-template-columns:1fr 1fr;gap:6px;overflow:visible;
-}
-body[data-layout="cosmos"] .ag{
-  min-height:48px;padding:6px 7px;gap:2px;grid-template-rows:16px auto auto;
-}
-body[data-layout="cosmos"] .ag-n{font-size:9.5px;letter-spacing:.35px}
-body[data-layout="cosmos"] .ag-t,body[data-layout="cosmos"] .ag-m{padding-left:0;font-size:8.5px}
-body[data-layout="cosmos"] .ag-h-left .mono{width:15px;height:15px;font-size:8px}
-body[data-layout="cosmos"] .rail-right .log-card{
-  background:rgba(5,8,17,.88);border:1px solid rgba(151,173,210,.18);
-  border-radius:12px;padding:10px 12px;height:155px;
-}
-
-/* Bottom-center sleek obsidian floating dialogue & command dock */
-body[data-layout="cosmos"] .chat-deck{
-  left:50%;right:auto;transform:translateX(-50%);
-  width:min(690px,calc(100% - 540px));min-width:440px;
-  border-radius:14px;background:rgba(4,7,16,.84);
-  border:1px solid color-mix(in srgb,var(--theme-1) 24%,rgba(150,175,215,.20));
-  box-shadow:0 22px 54px rgba(0,0,0,.78),0 0 36px -14px color-mix(in srgb,var(--accent) 26%,transparent);
-}
-body[data-layout="cosmos"] .center-col.chat-expanded{--chat-h:clamp(310px,54vh,600px)}
-body[data-layout="cosmos"] .center-col.chat-expanded .chat-deck{
-  width:min(820px,74vw);background:rgba(4,7,16,.94);
-}
-@media(max-width:1180px){
-  body[data-layout="cosmos"] .chat-deck{width:min(560px,calc(100% - 410px));min-width:360px}
-  body[data-layout="cosmos"] .rail-left{width:205px}
-  body[data-layout="cosmos"] .rail-right{width:228px}
-}
-@media(max-height:760px){
-  body[data-layout="cosmos"] #war{--chat-h:clamp(138px,19.5vh,166px)}
-  body[data-layout="cosmos"] .rail-left{gap:8px}
-  body[data-layout="cosmos"] .rail-left .rail-card{padding:8px 10px;gap:6px}
-}
-
 </style>
 </head>
-<body data-theme="astral" data-layout="cockpit">
+<body data-theme="astral">
 
 <!-- =========================================================================
      STAGE 1: ORIGINOS COLOR-ADAPTIVE DYNAMIC ISLAND
@@ -1238,10 +1141,6 @@ body[data-layout="cosmos"] .center-col.chat-expanded .chat-deck{
       </div>
 
       <div class="top-right">
-        <div class="layout-seg" id="layout-seg" title="Switch War Room UI Mode">
-          <button type="button" data-layout-btn="cockpit" class="active" onclick="setLayoutMode('cockpit')">Cockpit</button>
-          <button type="button" data-layout-btn="cosmos" onclick="setLayoutMode('cosmos')">Cosmos</button>
-        </div>
         <div class="theme-dots" title="Galaxy Nebula Theme">
           <button class="t-dot active" data-theme-btn="astral" style="background:#f2b866;color:#f2b866" title="Solar Astral" onclick="setGalaxyTheme('astral')"></button>
           <button class="t-dot" data-theme-btn="crimson" style="background:#f25c6e;color:#f25c6e" title="Crimson Nebula" onclick="setGalaxyTheme('crimson')"></button>
@@ -1466,7 +1365,7 @@ const MODE_COL={
   SPEAKING: [0.96,0.53,0.58]
 };
 
-let activeTheme='astral', activeLayout='cockpit', resetFrameBox=false;
+let activeTheme='astral';
 let mode='STANDBY', micLevel=0, shownLevel=0, cur=[...THEMES.astral.base], curNeb=[...THEMES.astral.neb];
 let isWarOpen=false, currentMedia=null, lastStatusStr='', decodeHandle=null;
 let currentListening=false, currentSpeaking=false, currentGhost=false, currentOpacity=0.78, logsOpen=false, chatExpanded=false, swarmDrawerOpen=true;
@@ -1480,19 +1379,6 @@ const enterStandby=()=>api('enter_standby');
 const killAero=()=>api('kill_aero');
 const rgb=c=>`rgb(${c.map(v=>Math.round(v*255)).join(',')})`;
 const modeColorArr=m=>MODE_COL[m]||THEMES[activeTheme].base;
-
-function setLayoutMode(name){
-  if(name!=='cockpit'&&name!=='cosmos') return;
-  activeLayout=name;
-  document.body.setAttribute('data-layout',name);
-  document.querySelectorAll('[data-layout-btn]').forEach(b=>b.classList.toggle('active',b.dataset.layoutBtn===name));
-  resetFrameBox=true;
-  try{localStorage.setItem('aero_war_layout',name);}catch(_){}
-}
-try{
-  const savedLayout=localStorage.getItem('aero_war_layout');
-  if(savedLayout==='cosmos'||savedLayout==='cockpit') setLayoutMode(savedLayout);
-}catch(_){}
 
 function setGalaxyTheme(name){
   if(!THEMES[name]) return;
@@ -2557,14 +2443,12 @@ setInterval(()=>{
     if(el.width!==W||el.height!==H){el.width=W;el.height=H;}
     const r=hero.getBoundingClientRect(),c=el.getBoundingClientRect();
     const stageTop=r.top-c.top,stageHeight=r.height;
-    const isCosmos=(activeLayout==='cosmos');
-    const top=stageTop+(chatExpanded?42:(isCosmos?54:57)),bottom=stageTop+stageHeight-(isCosmos?32:29);
+    const top=stageTop+(chatExpanded?42:57),bottom=stageTop+stageHeight-29;
     const span=Math.max(38,bottom-top);
     // Sphere, external orbit and projection are all bounded by the hero, with
-    // the pedestal below its center, never behind the composer or caption.
-    const radius=isCosmos?Math.min(span*.32,r.width*.21):Math.min(span*.34,r.width*.265);
-    const target={x:r.left-c.left+r.width/2,y:top+span*(isCosmos?.355:.38),radius};
-    if(resetFrameBox){frameBox=null;resetFrameBox=false;}
+    // the pedestal below its center, never behind the composer.
+    const radius=Math.min(span*.34,r.width*.265);
+    const target={x:r.left-c.left+r.width/2,y:top+span*.38,radius};
     if(!frameBox)frameBox=target;
     else for(const k of ['x','y','radius'])frameBox[k]+=(target[k]-frameBox[k])*(1-Math.exp(-dt*19));
     return {w,h,W,H,dpr,x:frameBox.x,y:frameBox.y,radius:Math.max(8,frameBox.radius),aspect:w/h};

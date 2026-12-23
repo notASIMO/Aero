@@ -861,11 +861,10 @@ def test_v94_mic_silence_guard_stt_filter_and_gemini_safe(monkeypatch):
     assert "Speaker (Realtek(R) Audio)" in pref_name and "muted=True" in reason
 
 
-def test_v95_dual_war_room_layouts_and_opacity():
+def test_v95_cockpit_opacity_and_webgl_safety():
     # Default war_opacity in main.py STATE definition boosted to 0.98 for crisp deep-space contrast
     main_src = open(main.__file__, encoding="utf-8").read()
     assert '"war_opacity": 0.98' in main_src
     ui_html = open(os.path.join(main.BASE_DIR, "ui.html"), encoding="utf-8").read()
-    for tok in ('data-layout="cockpit"', 'data-layout="cosmos"', "setLayoutMode", "aero_war_layout"):
-        assert tok in ui_html
+    assert 'data-layout="cosmos"' not in ui_html
     assert "pow(max(0." not in ui_html
