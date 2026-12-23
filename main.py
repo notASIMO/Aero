@@ -90,7 +90,7 @@ STATE = {
     "chat": [],
     "last_traces": [],
     "opacity": 0.78,
-    "war_opacity": 0.88,
+    "war_opacity": 0.98,
     "ghost": False,
     "persona": voice_engine.get_persona(),
     "pill_offset": [0, 0],
